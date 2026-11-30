@@ -52,7 +52,11 @@ export function createApi(deps) {
     },
 
     async exportMessages(args) {
-      return digest.export(args || {}, (args && args.format) || 'markdown');
+      return digest.export(args || {}, (args && args.format) || 'markdown', dataDir());
+    },
+
+    async summarizeConversations(args) {
+      return digest.summarize(args && args.cards, { maxConversations: Number((args && args.limit) || 20) });
     },
 
     async generateReport(args) {

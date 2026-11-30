@@ -146,7 +146,7 @@ export function apply(ctx, rawConfig) {
         onProgress: (progress) => emit('sync.progress', progress)
       });
       state.syncer = syncer;
-      state.digest = new DigestEngine({ store, config });
+      state.digest = new DigestEngine({ store, config, llm, logger });
       state.todo = new TodoEngine({ store, config, llm, logger, syncer });
       state.report = new ReportEngine({ store, config, llm, logger });
       state.caseRunner = new CaseRunner({ store, config, llm, logger, syncer });

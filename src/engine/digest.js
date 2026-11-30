@@ -1,12 +1,17 @@
 /**
  * 消息整理（需求文档 6.2 / 9.1 listConversations、listMessages）。
  */
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { buildXlsx } from '../util/xlsx.js';
 import { matchProject } from '../config.js';
 
 export class DigestEngine {
-  constructor({ store, config }) {
+  constructor({ store, config, llm, logger }) {
     this.store = store;
     this.config = config;
+    this.llm = llm;
+    this.logger = logger;
   }
 
   /** 区间内按会话聚合的卡片。 */
@@ -26,6 +31,9 @@ export class DigestEngine {
     }
     if (filter.onlyMine && myUserId) {
       extra += ' AND m.direction = 1';
+    }
+    if (filter.unreadOnly) {
+      extra += ' AND c.unread > 0';
     }
     params.push(Math.min(Number(filter.limit) || 300, 800));
 
@@ -136,8 +144,11 @@ export class DigestEngine {
     return `${who ? `${who}：` : ''}${String(row.text || '').slice(0, 80)}`;
   }
 
-  /** 导出会话内容。 */
-  export(filter, format) {
+  /**
+   * 导出会话内容。
+   * excel 直接写文件（返回路径），markdown/json 返回内容给前端下载。
+   */
+  export(filter, format, outDir) {
     const cards = this.listConversations(filter);
     const sections = [];
     for (const card of cards) {
@@ -146,6 +157,18 @@ export class DigestEngine {
     }
     if (format === 'json') {
       return { kind: 'json', data: sections };
+    }
+    if (format === 'excel' || format === 'xlsx') {
+      const rows = [['会话', '发言者', '时间', '消息类型', '正文']];
+      for (const section of sections) {
+        for (const message of section.messages) {
+          rows.push([section.card.title, message.from, message.readable, message.type, message.text]);
+        }
+      }
+      const buffer = buildXlsx([{ name: '聊天记录', rows }]);
+      const path = join(outDir, `聊天整理_${fmtDate(filter.from)}_${fmtDate(filter.to)}.xlsx`);
+      writeFileSync(path, buffer);
+      return { kind: 'file', path };
     }
     const lines = [`# 聊天记录整理（${fmtDate(filter.from)} ~ ${fmtDate(filter.to)}）`, ''];
     for (const section of sections) {
@@ -156,6 +179,42 @@ export class DigestEngine {
       lines.push('');
     }
     return { kind: 'markdown', data: lines.join('\n') };
+  }
+
+  /**
+   * 给若干个会话生成一句话摘要（需求 6.2 的「AI 摘要」）。
+   * 一次调用处理一批，避免每个会话单独请求。
+   */
+  async summarize(cards, { maxConversations = 20 } = {}) {
+    if (!this.llm || !this.llm.available()) throw new Error('当前没有可用的模型');
+    const picked = (cards || []).slice(0, maxConversations).filter((card) => card && card.conversationId);
+    if (!picked.length) return [];
+    const payload = picked.map((card) => ({
+      id: card.conversationId,
+      title: card.title,
+      count: card.messageCount,
+      messages: this.listMessages({
+        conversationId: card.conversationId,
+        from: 0,
+        to: Date.now(),
+        limit: 12
+      })
+        .slice(-12)
+        .map((message) => `${message.from}: ${String(message.text || '').slice(0, 120)}`)
+    }));
+    const prompt = `下面是若干即时通讯会话的最近消息，请为每个会话写一句不超过 40 字的摘要，说明在聊什么、有没有需要我处理的事。
+只输出 JSON 数组，每项 {"id": 会话id, "summary": 摘要}。不要编造消息里没有的内容。
+
+${JSON.stringify(payload, null, 2)}`;
+    const parsed = await this.llm.completeJson({
+      system: '你是开发者的工作助理，擅长把聊天压缩成一句事实摘要。',
+      prompt,
+      maxTokens: 3000
+    });
+    const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed.items) ? parsed.items : [];
+    return list
+      .filter((item) => item && item.id && item.summary)
+      .map((item) => ({ conversationId: String(item.id), summary: String(item.summary).slice(0, 120) }));
   }
 
   myUserId() {

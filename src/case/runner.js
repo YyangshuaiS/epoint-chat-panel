@@ -242,7 +242,18 @@ export class CaseRunner {
   markDraftSent(draftId, messageUid) {
     this.store.run("UPDATE drafts SET status = 'sent', sent_uid = ? WHERE id = ?", messageUid, draftId);
     const row = this.store.get('SELECT * FROM drafts WHERE id = ?', draftId);
-    if (row) this.store.run("UPDATE cases SET status = 'replied' WHERE id = ?", row.case_id);
+    if (row) {
+      const caseRow = this.store.get('SELECT * FROM cases WHERE id = ?', row.case_id);
+      this.store.run("UPDATE cases SET status = 'replied' WHERE id = ?", row.case_id);
+      // 状态机：待办从 in_progress 走到 replied，等对方补充后再转 follow_up
+      if (caseRow && caseRow.todo_id) {
+        this.store.run(
+          "UPDATE todos SET status = 'replied', updated_at = ? WHERE id = ? AND status IN ('new','in_progress','follow_up')",
+          Date.now(),
+          caseRow.todo_id
+        );
+      }
+    }
     return this.getDraft(draftId);
   }
 

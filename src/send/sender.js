@@ -74,6 +74,25 @@ export class Sender {
       this.audit('send.auto.skipped', conversation.id, { template: template ? template.id : '', reasons: decision.reasons }, 'skip');
       return { ok: false, skipped: true, reasons: decision.reasons, template: template ? template.id : '' };
     }
+
+    // 无效期：同一会话 24 小时内就同一模板追问过，且对方没回，就不重复追问
+    const repeated = this.store.get(
+      `SELECT created_at FROM audit
+       WHERE action = 'send.ok' AND result = 'ok'
+         AND json_extract(payload, '$.kind') = 'auto'
+         AND json_extract(payload, '$.conversationId') = ?
+         AND json_extract(payload, '$.template') = ?
+         AND created_at > ?
+       ORDER BY created_at DESC LIMIT 1`,
+      conversation.id,
+      template.id,
+      Date.now() - 24 * 3600 * 1000
+    );
+    if (repeated) {
+      const reasons = [`24 小时内已就该模板追问过（${new Date(Number(repeated.created_at)).toLocaleString()}），等待对方回复`];
+      this.audit('send.auto.skipped', conversation.id, { template: template.id, reasons }, 'skip');
+      return { ok: false, skipped: true, reasons, template: template.id };
+    }
     const result = await this.deliver({
       conversationType: conversation.conversation_type,
       targetId: conversation.target_id,

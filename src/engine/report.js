@@ -203,7 +203,8 @@ export class ReportEngine {
         seq: row.seq,
         title: row.title,
         content: row.content,
-        edited: Boolean(row.edited)
+        edited: Boolean(row.edited),
+        overtime: isWeekend(row.day)
       })),
       days: groupByDay(items)
     };
@@ -306,7 +307,8 @@ function groupByDay(rows) {
       seq: row.seq,
       title: row.title,
       content: row.content,
-      edited: Boolean(row.edited)
+      edited: Boolean(row.edited),
+      overtime: isWeekend(row.day)
     });
   }
   return result;

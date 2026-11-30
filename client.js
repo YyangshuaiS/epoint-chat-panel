@@ -173,6 +173,9 @@ window.__ModuleLoader__.load({
       const [type, setType] = useState('all');
       const [project, setProject] = useState('all');
       const [onlyMine, setOnlyMine] = useState(false);
+      const [unreadOnly, setUnreadOnly] = useState(false);
+      const [summaries, setSummaries] = useState({});
+      const [notice, setNotice] = useState('');
       const [cards, setCards] = useState([]);
       const [openConv, setOpenConv] = useState(null);
       const [messages, setMessages] = useState([]);
@@ -199,7 +202,8 @@ window.__ModuleLoader__.load({
             type: type === 'all' ? undefined : Number(type),
             project: project === 'all' ? undefined : project,
             keyword: keyword.trim() || undefined,
-            onlyMine
+            onlyMine,
+            unreadOnly
           });
           if (!accept()) return;
           setCards(data || []);
@@ -208,7 +212,7 @@ window.__ModuleLoader__.load({
         } finally {
           setBusy(false);
         }
-      }, [rangeMs, type, project, keyword, onlyMine]);
+      }, [rangeMs, type, project, keyword, onlyMine, unreadOnly]);
 
       useEffect(() => {
         const timer = setTimeout(() => { load(); }, keyword ? 400 : 0);
@@ -240,10 +244,35 @@ window.__ModuleLoader__.load({
         try {
           const { from: start, to: end } = rangeMs();
           const result = await call('exportMessages', { from: start, to: end, keyword: keyword.trim() || undefined, format });
-          if (result.kind === 'markdown') download(`聊天整理_${from}_${to}.md`, result.data, 'text/markdown');
-          else download(`聊天整理_${from}_${to}.json`, JSON.stringify(result.data, null, 2), 'application/json');
+          if (!result) return;
+          if (result.kind === 'file') {
+            setNotice(`已导出到 ${result.path}`);
+          } else if (result.kind === 'markdown') {
+            download(`聊天整理_${from}_${to}.md`, result.data, 'text/markdown');
+          } else {
+            download(`聊天整理_${from}_${to}.json`, JSON.stringify(result.data, null, 2), 'application/json');
+          }
         } catch (err) {
           setError(err instanceof Error ? err.message : String(err));
+        }
+      };
+
+      const makeSummaries = async () => {
+        setBusy(true);
+        setError('');
+        try {
+          const list = await call('summarizeConversations', {
+            cards: cards.slice(0, 20).map((card) => ({ conversationId: card.conversationId, title: card.title, messageCount: card.messageCount })),
+            limit: 20
+          });
+          const map = {};
+          for (const item of list || []) map[item.conversationId] = item.summary;
+          setSummaries(map);
+          setNotice(`已为 ${Object.keys(map).length} 个会话生成摘要`);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : String(err));
+        } finally {
+          setBusy(false);
         }
       };
 
@@ -285,13 +314,20 @@ window.__ModuleLoader__.load({
             h('input', { type: 'checkbox', checked: onlyMine, onChange: (e) => setOnlyMine(e.target.checked) }),
             '仅看我参与'
           ),
+          h('label', { className: 'epcp-meta', style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+            h('input', { type: 'checkbox', checked: unreadOnly, onChange: (e) => setUnreadOnly(e.target.checked) }),
+            '仅未读'
+          ),
           h('span', { className: 'epcp-spacer' }),
           h(Btn, { onClick: load, disabled: busy }, busy ? '加载中…' : '刷新'),
           h(Btn, { onClick: () => exportAs('markdown') }, '导出 MD'),
           h(Btn, { onClick: () => exportAs('json') }, '导出 JSON'),
+          h(Btn, { onClick: () => exportAs('excel') }, '导出 Excel'),
+          h(Btn, { onClick: makeSummaries, disabled: busy || !cards.length }, '生成摘要'),
           h(Btn, { variant: 'primary', onClick: generateReport, disabled: busy }, '生成任务')
         ),
         error ? h('div', { className: 'epcp-error' }, error) : null,
+        notice ? h('div', { className: 'epcp-note', style: { marginBottom: '8px' } }, notice) : null,
         !cards.length && !busy ? h(Empty, null, '该区间内没有消息，先点状态栏的「立即同步」') : null,
         cards.map((card) => h('div', { key: card.conversationId, className: 'epcp-card' },
           h('div', { className: 'epcp-card-head' },
@@ -303,6 +339,7 @@ window.__ModuleLoader__.load({
             h(Btn, { onClick: () => openTimeline(card) }, '查看'),
             h(Btn, { onClick: () => props.onCreateCase(card) }, '去办理')
           ),
+          summaries[card.conversationId] ? h('div', { className: 'epcp-preview', style: { color: 'var(--dsw-alias-brand-primary)' } }, summaries[card.conversationId]) : null,
           h('div', { className: 'epcp-preview' }, card.preview),
           h('div', { className: 'epcp-tags' },
             (card.participants || []).map((name) => h('span', { key: name, className: 'epcp-tag' }, name)),
@@ -359,6 +396,8 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false);
       const [suppressions, setSuppressions] = useState([]);
       const [showSupp, setShowSupp] = useState(false);
+      const [dismissDays, setDismissDays] = useState('7');
+      const [dismissReason, setDismissReason] = useState('已处理');
       const guardRef = useRef(null);
       if (!guardRef.current) guardRef.current = createLatestGuard();
 
@@ -393,7 +432,13 @@ window.__ModuleLoader__.load({
 
       const dismiss = async (todo) => {
         try {
-          await call('dismissTodo', { todoId: todo.id, scope: 'conversation', days: 7, reason: '已处理或不相关' });
+          const days = Number(dismissDays);
+          await call('dismissTodo', {
+            todoId: todo.id,
+            scope: 'conversation',
+            days,
+            reason: dismissReason
+          });
           await load();
         } catch (err) {
           setError(err instanceof Error ? err.message : String(err));
@@ -432,6 +477,16 @@ window.__ModuleLoader__.load({
             h('option', { value: 'high' }, '高'),
             h('option', { value: 'normal' }, '普通'),
             h('option', { value: 'low' }, '低')
+          ),
+          h(Field, { label: '忽略' },
+            h('select', { className: 'epcp-select', value: dismissDays, onChange: (e) => setDismissDays(e.target.value) },
+              h('option', { value: '1' }, '24 小时'),
+              h('option', { value: '7' }, '7 天'),
+              h('option', { value: '0' }, '永久')
+            ),
+            h('select', { className: 'epcp-select', value: dismissReason, onChange: (e) => setDismissReason(e.target.value) },
+              ['已处理', '不相关', '已在别处跟进', '误判', '暂不处理'].map((item) => h('option', { key: item, value: item }, item))
+            )
           ),
           h('span', { className: 'epcp-spacer', style: { flex: 1 } }),
           h(Btn, { onClick: load, disabled: busy }, '刷新'),
@@ -591,6 +646,7 @@ window.__ModuleLoader__.load({
                   h('div', { className: 'epcp-card-head' },
                     h('span', { className: 'epcp-mono' }, String(item.seq).padStart(2, '0')),
                     h('span', { className: 'epcp-card-title' }, item.title),
+                    item.overtime ? h('span', { className: 'epcp-tag epcp-tag-warn' }, '加班') : null,
                     item.edited ? h('span', { className: 'epcp-tag' }, '已编辑') : null,
                     h('span', { className: 'epcp-spacer', style: { flex: 1 } }),
                     h(Btn, { onClick: () => { setEditing(item); setDraft({ title: item.title, content: item.content }); } }, '编辑')
