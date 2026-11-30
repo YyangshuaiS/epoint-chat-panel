@@ -1,22 +1,24 @@
 /**
- * 新点即时通讯智能面板 · 浏览器端。
+ * 新点通讯面板 · 浏览器端（专业办理工作台）
  *
- * 由左侧栏底部的「通讯」图标打开全屏面板；所有数据通过同源
- * POST /epoint-chat-panel/api 从 Host 取得，浏览器端不直接连 MCP。
+ * 设计依据：docs/plans/2026-11-30-ui-ux-redesign-design.md
+ * - main 槽位整页，不替换 DSH 侧栏与主题，不引入任何 UI 库，只用 React + h()；
+ * - 页面底色固定 --dsw-alias-bg-layer-1，壁纸插件开启时也不透出壁纸；
+ * - 四导航：工作 / 任务清单 / 审计 / 设置；办理 Case 从工作队列进入，不再是独立页签；
+ * - 所有外发默认人工确认，发送前展示最终全文，发送结果以 Host 真实返回为准。
  */
 window.__ModuleLoader__.load({
   id: '@local/epoint-chat-panel',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
-    const { useState, useEffect, useCallback, useMemo, useRef } = React;
+    const { useState, useEffect, useCallback, useMemo, useRef, useLayoutEffect } = React;
 
     const API = '/epoint-chat-panel/api';
-
-    // ---------- 主面板导航 ----------
-    // 面板注册到 main 槽位（key = PANEL_ID），通过 layout.selectPanel 切换，
-    // 不再以浮层形式盖在当前界面上。
     const PANEL_ID = 'epoint-chat-panel';
+    const AI_MARK = '\n\n—— 本消息由 AI 助手代发';
+
+    // ---------- 宿主面板切换 ----------
     let layoutRef = null;
     let pluginCtx = null;
     function resolveLayout(ctx) {
@@ -58,12 +60,12 @@ window.__ModuleLoader__.load({
       if (response.status === 404 || response.status === 405) {
         throw new Error('插件接口未就绪：请刷新页面；若仍失败，在 Plugins 里确认「新点通讯面板」已启用');
       }
-      const payload = await response.json().catch(() => ({ ok: false, error: `响应不是 JSON（HTTP ${response.status}）` }));
+      const payload = await response.json().catch(() => ({ ok: false, error: '响应不是 JSON（HTTP ' + response.status + '）' }));
       if (!payload || payload.ok !== true) throw new Error((payload && payload.error) || '请求失败');
       return payload.data;
     }
 
-    /** 带序号防竞态：只接受最后一次发起的结果。 */
+    /** 只接受最后一次发起的结果，旧请求不得覆盖新状态。 */
     function createLatestGuard() {
       let seq = 0;
       return () => {
@@ -73,998 +75,3963 @@ window.__ModuleLoader__.load({
       };
     }
 
-    // ---------- 小工具 ----------
-    const pad = (n) => String(n).padStart(2, '0');
+    const errorText = (error) => (error instanceof Error ? error.message : String(error));
+
+    // ---------- 格式化 ----------
+    const pad2 = (num) => String(num).padStart(2, '0');
+    const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
     function fmtTime(value) {
       const num = Number(value);
       if (!num) return '—';
       const date = new Date(num);
-      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+      return date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate()) + ' ' + pad2(date.getHours()) + ':' + pad2(date.getMinutes());
+    }
+    function fmtClock(value) {
+      const num = Number(value);
+      if (!num) return '—';
+      const date = new Date(num);
+      return pad2(date.getHours()) + ':' + pad2(date.getMinutes()) + ':' + pad2(date.getSeconds());
     }
     function fmtDay(value) {
       const num = Number(value);
-      if (!num) return '';
+      if (!num) return '—';
       const date = new Date(num);
-      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+      return date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate());
     }
     function today(offsetDays) {
       const date = new Date();
       date.setDate(date.getDate() + (offsetDays || 0));
-      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+      return fmtDay(date.getTime());
     }
-
-    const styles = `
-.epcp-entry{display:flex;align-items:center;gap:6px;height:28px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;font-size:12px;font-family:inherit}
-.epcp-entry:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
-.epcp-entry-dot{width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-state-success-primary)}
-.epcp-glyph{width:16px;height:16px;display:block}
-.epcp-page{height:100%;width:100%;display:flex;flex-direction:column;background:var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-base));color:var(--dsw-alias-label-primary);font-size:13px;overflow:hidden}
-.epcp-pageInner{height:100%;min-height:0;display:flex;flex-direction:column}
-.epcp-nav{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;font-size:12px;font-family:inherit}
-.epcp-nav:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
-.epcp-menuRow{display:flex;align-items:center;gap:8px;width:100%;height:32px;padding:0 10px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary);cursor:pointer;font-size:13px;font-family:inherit;text-align:left}
-.epcp-menuRow:hover{background:var(--dsw-alias-bg-layer-2)}
-.epcp-menuIcon{width:16px;height:16px;flex:0 0 auto;opacity:.85}
-.epcp-head{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid var(--dsw-alias-border-l1);flex:0 0 auto}
-.epcp-title{font-size:15px;font-weight:600;margin:0}
-.epcp-sub{color:var(--dsw-alias-label-tertiary);font-size:12px}
-.epcp-spacer{flex:1}
-.epcp-btn{height:28px;padding:0 10px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);cursor:pointer;font-size:12px;font-family:inherit}
-.epcp-btn:hover{background:var(--dsw-alias-bg-layer-2)}
-.epcp-btn:disabled{opacity:.45;cursor:not-allowed}
-.epcp-btn-primary{background:var(--dsw-alias-brand-primary);border-color:var(--dsw-alias-brand-primary);color:#fff}
-.epcp-btn-danger{color:var(--dsw-alias-state-error-primary)}
-.epcp-tabs{display:flex;gap:4px;padding:8px 14px 0;border-bottom:1px solid var(--dsw-alias-border-l1);flex:0 0 auto}
-.epcp-tab{height:32px;padding:0 12px;border:0;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;font-size:13px;border-bottom:2px solid transparent;font-family:inherit}
-.epcp-tab[data-active="true"]{color:var(--dsw-alias-brand-primary);border-bottom-color:var(--dsw-alias-brand-primary)}
-.epcp-body{flex:1;overflow:auto;padding:14px 18px 24px}
-.epcp-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
-.epcp-input,.epcp-select{height:28px;padding:0 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font-size:12px;font-family:inherit}
-.epcp-input-wide{min-width:200px}
-.epcp-card{border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:10px 12px;margin-bottom:8px;background:var(--dsw-alias-bg-layer-2)}
-.epcp-card-head{display:flex;align-items:center;gap:8px;margin-bottom:4px}
-.epcp-card-title{font-weight:600;font-size:13px}
-.epcp-meta{color:var(--dsw-alias-label-tertiary);font-size:11px}
-.epcp-preview{color:var(--dsw-alias-label-secondary);font-size:12px;margin-top:4px;line-height:1.5;word-break:break-all}
-.epcp-tags{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
-.epcp-tag{font-size:11px;padding:1px 6px;border-radius:10px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}
-.epcp-tag-high{background:var(--dsw-alias-state-error-primary);color:#fff}
-.epcp-tag-warn{background:var(--dsw-alias-state-warn-primary);color:#fff}
-.epcp-tag-ok{background:var(--dsw-alias-state-success-primary);color:#fff}
-.epcp-empty{color:var(--dsw-alias-label-tertiary);font-size:12px;padding:24px 0;text-align:center}
-.epcp-error{color:var(--dsw-alias-state-error-primary);font-size:12px;margin:8px 0}
-.epcp-status{display:flex;gap:16px;align-items:center;padding:8px 18px;border-top:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-tertiary);font-size:11px;flex:0 0 auto;flex-wrap:wrap}
-.epcp-dot{width:7px;height:7px;border-radius:50%;display:inline-block;margin-right:4px}
-.epcp-dot-on{background:var(--dsw-alias-state-success-primary)}
-.epcp-dot-off{background:var(--dsw-alias-state-error-primary)}
-.epcp-dot-idle{background:var(--dsw-alias-state-idle-primary)}
-.epcp-drawer{position:absolute;inset:0;background:var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-base));display:flex;flex-direction:column;z-index:2}
-.epcp-msg{display:flex;gap:8px;padding:6px 0;border-bottom:1px solid var(--dsw-alias-border-l1)}
-.epcp-msg-me{flex-direction:row-reverse}
-.epcp-msg-who{width:64px;flex:0 0 auto;color:var(--dsw-alias-label-tertiary);font-size:11px;text-align:right}
-.epcp-msg-text{flex:1;line-height:1.6;word-break:break-word;white-space:pre-wrap}
-.epcp-day{margin:14px 0 6px;font-weight:600;font-size:13px;display:flex;align-items:center;gap:8px}
-.epcp-item{border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:8px 10px;margin-bottom:6px}
-.epcp-textarea{width:100%;min-height:180px;padding:8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font-size:12px;line-height:1.6;font-family:inherit;resize:vertical;box-sizing:border-box}
-.epcp-mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px}
-.epcp-grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.epcp-note{background:var(--dsw-alias-bg-layer-2);border-radius:6px;padding:8px 10px;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.6}
-`;
-
-    // ---------- 通用控件 ----------
-    function Btn(props) {
-      const cls = ['epcp-btn'];
-      if (props.variant === 'primary') cls.push('epcp-btn-primary');
-      if (props.variant === 'danger') cls.push('epcp-btn-danger');
-      return h('button', { type: 'button', className: cls.join(' '), disabled: props.disabled, onClick: props.onClick, title: props.title }, props.children);
+    /** '2026-11-30' → '11-30 周一' */
+    function dayText(day) {
+      const text = String(day || '');
+      const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+      if (!match) return text;
+      const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+      return match[2] + '-' + match[3] + ' ' + WEEKDAYS[date.getDay()];
     }
-
-    function Field(props) {
-      return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } }, props.label ? h('span', { className: 'epcp-meta' }, props.label) : null, props.children);
+    function relTime(value) {
+      const num = Number(value);
+      if (!num) return '';
+      const diff = Date.now() - num;
+      if (diff < 60 * 1000) return '刚刚';
+      if (diff < 60 * 60 * 1000) return Math.floor(diff / 60000) + ' 分钟前';
+      if (diff < 24 * 60 * 60 * 1000) return Math.floor(diff / 3600000) + ' 小时前';
+      if (diff < 7 * 24 * 60 * 60 * 1000) return Math.floor(diff / 86400000) + ' 天前';
+      const date = new Date(num);
+      return pad2(date.getMonth() + 1) + '-' + pad2(date.getDate());
     }
-
-    function Empty(props) {
-      return h('div', { className: 'epcp-empty' }, props.children || '暂无数据');
+    function excerpt(text, max) {
+      const flat = String(text || '').replace(/\s+/g, ' ').trim();
+      const limit = max || 120;
+      return flat.length > limit ? flat.slice(0, limit) + '…' : flat;
     }
-
-    function useAsync(fn, deps) {
-      const [state, setState] = useState({ loading: false, error: '', data: null });
-      const run = useCallback(async (...args) => {
-        setState((prev) => ({ ...prev, loading: true, error: '' }));
-        try {
-          const data = await fn(...args);
-          setState({ loading: false, error: '', data });
-          return data;
-        } catch (error) {
-          setState({ loading: false, error: error instanceof Error ? error.message : String(error), data: null });
-          return null;
-        }
-      }, deps || []);
-      return [state, run];
-    }
-
-    // ---------- 消息整理 ----------
-    const RANGE_PRESETS = [
-      { key: 'today', label: '今天', days: 0 },
-      { key: '3d', label: '近 3 天', days: 2 },
-      { key: '7d', label: '近 7 天', days: 6 }
-    ];
-
-    function DigestTab(props) {
-      const [preset, setPreset] = useState('7d');
-      const [from, setFrom] = useState(today(-6));
-      const [to, setTo] = useState(today(0));
-      const [keyword, setKeyword] = useState('');
-      const [type, setType] = useState('all');
-      const [project, setProject] = useState('all');
-      const [onlyMine, setOnlyMine] = useState(false);
-      const [unreadOnly, setUnreadOnly] = useState(false);
-      const [summaries, setSummaries] = useState({});
-      const [notice, setNotice] = useState('');
-      const [cards, setCards] = useState([]);
-      const [openConv, setOpenConv] = useState(null);
-      const [messages, setMessages] = useState([]);
-      const [error, setError] = useState('');
-      const [busy, setBusy] = useState(false);
-      const guardRef = useRef(null);
-      if (!guardRef.current) guardRef.current = createLatestGuard();
-      const projects = (props.config && props.config.projects) || [];
-
-      const rangeMs = useCallback(() => ({
-        from: new Date(`${from}T00:00:00`).getTime(),
-        to: new Date(`${to}T23:59:59`).getTime()
-      }), [from, to]);
-
-      const load = useCallback(async () => {
-        const accept = guardRef.current();
-        setBusy(true);
-        setError('');
-        try {
-          const { from: start, to: end } = rangeMs();
-          const data = await call('listConversations', {
-            from: start,
-            to: end,
-            type: type === 'all' ? undefined : Number(type),
-            project: project === 'all' ? undefined : project,
-            keyword: keyword.trim() || undefined,
-            onlyMine,
-            unreadOnly
-          });
-          if (!accept()) return;
-          setCards(data || []);
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        } finally {
-          setBusy(false);
-        }
-      }, [rangeMs, type, project, keyword, onlyMine, unreadOnly]);
-
-      useEffect(() => {
-        const timer = setTimeout(() => { load(); }, keyword ? 400 : 0);
-        return () => clearTimeout(timer);
-      }, [load]);
-
-      const applyPreset = (key) => {
-        setPreset(key);
-        const item = RANGE_PRESETS.find((entry) => entry.key === key);
-        if (item) {
-          setFrom(today(-item.days));
-          setTo(today(0));
-        }
-      };
-
-      const openTimeline = async (card) => {
-        setOpenConv(card);
-        setMessages([]);
-        try {
-          const { from: start, to: end } = rangeMs();
-          const list = await call('listMessages', { conversationId: card.conversationId, from: start, to: end, limit: 500 });
-          setMessages(list || []);
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      };
-
-      const exportAs = async (format) => {
-        try {
-          const { from: start, to: end } = rangeMs();
-          const result = await call('exportMessages', { from: start, to: end, keyword: keyword.trim() || undefined, format });
-          if (!result) return;
-          if (result.kind === 'file') {
-            setNotice(`已导出到 ${result.path}`);
-          } else if (result.kind === 'markdown') {
-            download(`聊天整理_${from}_${to}.md`, result.data, 'text/markdown');
-          } else {
-            download(`聊天整理_${from}_${to}.json`, JSON.stringify(result.data, null, 2), 'application/json');
-          }
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      };
-
-      const makeSummaries = async () => {
-        setBusy(true);
-        setError('');
-        try {
-          const list = await call('summarizeConversations', {
-            cards: cards.slice(0, 20).map((card) => ({ conversationId: card.conversationId, title: card.title, messageCount: card.messageCount })),
-            limit: 20
-          });
-          const map = {};
-          for (const item of list || []) map[item.conversationId] = item.summary;
-          setSummaries(map);
-          setNotice(`已为 ${Object.keys(map).length} 个会话生成摘要`);
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        } finally {
-          setBusy(false);
-        }
-      };
-
-      const generateReport = async () => {
-        setBusy(true);
-        setError('');
-        try {
-          const result = await call('generateReport', { from, to, perDay: (props.config && props.config.config && props.config.config.perDayTasks) || undefined, includeWeekend: false });
-          props.onReportGenerated(result);
-          props.onTab('report');
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        } finally {
-          setBusy(false);
-        }
-      };
-
-      return h('div', null,
-        h('div', { className: 'epcp-toolbar' },
-          RANGE_PRESETS.map((item) => h(Btn, { key: item.key, variant: preset === item.key ? 'primary' : undefined, onClick: () => applyPreset(item.key) }, item.label)),
-          h(Field, { label: '自定' },
-            h('input', { className: 'epcp-input', type: 'date', value: from, onChange: (e) => { setPreset('custom'); setFrom(e.target.value); } }),
-            h('span', { className: 'epcp-meta' }, '至'),
-            h('input', { className: 'epcp-input', type: 'date', value: to, onChange: (e) => { setPreset('custom'); setTo(e.target.value); } })
-          )
-        ),
-        h('div', { className: 'epcp-toolbar' },
-          h('input', { className: 'epcp-input epcp-input-wide', placeholder: '搜索关键词', value: keyword, onChange: (e) => setKeyword(e.target.value) }),
-          h('select', { className: 'epcp-select', value: type, onChange: (e) => setType(e.target.value) },
-            h('option', { value: 'all' }, '全部会话'),
-            h('option', { value: '1' }, '私聊'),
-            h('option', { value: '3' }, '群聊')
-          ),
-          h('select', { className: 'epcp-select', value: project, onChange: (e) => setProject(e.target.value) },
-            h('option', { value: 'all' }, '全部项目'),
-            projects.map((item) => h('option', { key: item.id, value: item.id }, item.name))
-          ),
-          h('label', { className: 'epcp-meta', style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
-            h('input', { type: 'checkbox', checked: onlyMine, onChange: (e) => setOnlyMine(e.target.checked) }),
-            '仅看我参与'
-          ),
-          h('label', { className: 'epcp-meta', style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
-            h('input', { type: 'checkbox', checked: unreadOnly, onChange: (e) => setUnreadOnly(e.target.checked) }),
-            '仅未读'
-          ),
-          h('span', { className: 'epcp-spacer' }),
-          h(Btn, { onClick: load, disabled: busy }, busy ? '加载中…' : '刷新'),
-          h(Btn, { onClick: () => exportAs('markdown') }, '导出 MD'),
-          h(Btn, { onClick: () => exportAs('json') }, '导出 JSON'),
-          h(Btn, { onClick: () => exportAs('excel') }, '导出 Excel'),
-          h(Btn, { onClick: makeSummaries, disabled: busy || !cards.length }, '生成摘要'),
-          h(Btn, { variant: 'primary', onClick: generateReport, disabled: busy }, '生成任务')
-        ),
-        error ? h('div', { className: 'epcp-error' }, error) : null,
-        notice ? h('div', { className: 'epcp-note', style: { marginBottom: '8px' } }, notice) : null,
-        !cards.length && !busy ? h(Empty, null, '该区间内没有消息，先点状态栏的「立即同步」') : null,
-        cards.map((card) => h('div', { key: card.conversationId, className: 'epcp-card' },
-          h('div', { className: 'epcp-card-head' },
-            h('span', { className: 'epcp-card-title' }, card.title || card.targetId),
-            h('span', { className: 'epcp-meta' }, card.conversationType === 3 ? '群聊' : '私聊'),
-            card.unread ? h('span', { className: 'epcp-tag epcp-tag-high' }, `未读 ${card.unread}`) : null,
-            h('span', { className: 'epcp-spacer', style: { flex: 1 } }),
-            h('span', { className: 'epcp-meta' }, `${card.messageCount} 条 · ${fmtTime(card.lastTime)}`),
-            h(Btn, { onClick: () => openTimeline(card) }, '查看'),
-            h(Btn, { onClick: () => props.onCreateCase(card) }, '去办理')
-          ),
-          summaries[card.conversationId] ? h('div', { className: 'epcp-preview', style: { color: 'var(--dsw-alias-brand-primary)' } }, summaries[card.conversationId]) : null,
-          h('div', { className: 'epcp-preview' }, card.preview),
-          h('div', { className: 'epcp-tags' },
-            (card.participants || []).map((name) => h('span', { key: name, className: 'epcp-tag' }, name)),
-            (card.keywords || []).map((word) => h('span', { key: word, className: 'epcp-tag epcp-tag-warn' }, word)),
-            card.projectId ? h('span', { className: 'epcp-tag epcp-tag-ok' }, projectName(projects, card.projectId)) : null
-          )
-        )),
-        openConv ? h('div', { className: 'epcp-drawer' },
-          h('div', { className: 'epcp-head' },
-            h('h3', { className: 'epcp-title' }, openConv.title),
-            h('span', { className: 'epcp-spacer', style: { flex: 1 } }),
-            h(Btn, { onClick: () => setOpenConv(null) }, '关闭')
-          ),
-          h('div', { className: 'epcp-body' },
-            messages.length
-              ? messages.map((message) => h('div', { key: message.uid, className: `epcp-msg ${Number(message.direction) === 1 ? 'epcp-msg-me' : ''}` },
-                  h('div', { className: 'epcp-msg-who' }, message.from),
-                  h('div', { className: 'epcp-msg-text' },
-                    h('div', null, message.text),
-                    h('div', { className: 'epcp-meta' }, message.readable)
-                  )
-                ))
-              : h(Empty)
-          )
-        ) : null
-      );
-    }
-
-    function projectName(projects, id) {
-      const found = (projects || []).find((item) => item.id === id);
-      return found ? found.name : id;
-    }
-
-    function download(filename, content, mime) {
+    function prettyJson(value) {
       try {
-        const blob = new Blob([content], { type: `${mime};charset=utf-8` });
+        return JSON.stringify(value, null, 2);
+      } catch {
+        return String(value);
+      }
+    }
+    /** 发送预览：与 Host 的 AI 标注规则保持一致，但只用于展示，不参与实际发送拼接。 */
+    function composePreview(text) {
+      const body = String(text || '').trim();
+      if (!body) return '';
+      return body.indexOf('本消息由 AI 助手代发') >= 0 ? body : body + AI_MARK;
+    }
+    async function copyText(text) {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(String(text || ''));
+          return true;
+        }
+      } catch {
+        /* 走下面的兜底 */
+      }
+      try {
+        const area = document.createElement('textarea');
+        area.value = String(text || '');
+        area.setAttribute('readonly', 'readonly');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(area);
+        return ok;
+      } catch {
+        return false;
+      }
+    }
+    function downloadText(filename, content, mime) {
+      try {
+        const blob = new Blob([content], { type: mime + ';charset=utf-8' });
         const url = URL.createObjectURL(blob);
         const anchor = document.createElement('a');
         anchor.href = url;
         anchor.download = filename;
         anchor.click();
         setTimeout(() => URL.revokeObjectURL(url), 5000);
+        return true;
       } catch {
-        /* 浏览器阻止下载时静默失败，Host 侧导出仍可用 */
+        return false;
       }
     }
 
-    // ---------- 待办 ----------
-    function TodosTab(props) {
-      const [status, setStatus] = useState('open');
-      const [priority, setPriority] = useState('all');
-      const [items, setItems] = useState([]);
-      const [error, setError] = useState('');
-      const [busy, setBusy] = useState(false);
-      const [suppressions, setSuppressions] = useState([]);
-      const [showSupp, setShowSupp] = useState(false);
-      const [dismissDays, setDismissDays] = useState('7');
-      const [dismissReason, setDismissReason] = useState('已处理');
-      const guardRef = useRef(null);
-      if (!guardRef.current) guardRef.current = createLatestGuard();
+    // ---------- 语义标签 ----------
+    const PRIORITY_META = {
+      high: { label: '高优先级', short: '高', tone: 'danger' },
+      normal: { label: '普通', short: '普通', tone: 'neutral' },
+      low: { label: '低优先级', short: '低', tone: 'neutral' }
+    };
+    const CATEGORY_LABEL = { bug: '缺陷', question: '问题咨询', requirement: '需求', ops: '运维', other: '其他' };
+    const TODO_STATUS = {
+      new: { label: '待处理', tone: 'brand' },
+      in_progress: { label: '办理中', tone: 'warning' },
+      follow_up: { label: '待跟进', tone: 'warning' },
+      replied: { label: '已回复', tone: 'success' },
+      dismissed: { label: '已忽略', tone: 'neutral' }
+    };
+    const SCOPE_LABEL = { todo: '单条待办', conversation: '整个会话', topic: '关键词', sender: '发送人' };
+    const AUDIT_ACTION_LABEL = {
+      'case.analyze': '分析案件',
+      'todo.create': '生成待办',
+      'todo.dismiss': '忽略待办',
+      'send.ok': '发送成功',
+      'send.fail': '发送失败',
+      'send.auto.skipped': '自动发送被拦截',
+      'settings.sensitiveWords': '修改敏感词'
+    };
+    const RESULT_META = {
+      ok: { label: '成功', tone: 'success' },
+      fail: { label: '失败', tone: 'danger' },
+      skip: { label: '跳过', tone: 'warning' }
+    };
 
-      const load = useCallback(async () => {
-        const accept = guardRef.current();
-        setBusy(true);
-        try {
-          const data = await call('listTodos', { status, priority });
-          if (!accept()) return;
-          setItems(data || []);
-          setError('');
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        } finally {
-          setBusy(false);
-        }
-      }, [status, priority]);
+    function projectName(projects, id) {
+      const found = (projects || []).find((item) => item.id === id);
+      return found ? found.name : String(id || '');
+    }
+    function priorityMeta(value) {
+      return PRIORITY_META[value] || PRIORITY_META.normal;
+    }
+    function todoStatusMeta(value) {
+      return TODO_STATUS[value] || TODO_STATUS.new;
+    }
+    function auditActionLabel(action) {
+      return AUDIT_ACTION_LABEL[action] || action;
+    }
 
-      useEffect(() => { load(); }, [load]);
+    // ---------- 通用 hooks ----------
+    /** 容器实际宽度（不依赖显示器分辨率），用于按容器降级布局。 */
+    function useElementWidth(ref) {
+      const [width, setWidth] = useState(0);
+      useEffect(() => {
+        const node = ref.current;
+        if (!node) return undefined;
+        setWidth(node.clientWidth);
+        if (typeof ResizeObserver !== 'function') return undefined;
+        const observer = new ResizeObserver((entries) => {
+          const entry = entries[0];
+          if (entry) setWidth(Math.round(entry.contentRect.width));
+        });
+        observer.observe(node);
+        return () => observer.disconnect();
+      }, [ref]);
+      return width;
+    }
+    function widthClass(width) {
+      if (!width) return 'epcp-w-lg';
+      if (width >= 1500) return 'epcp-w-xl';
+      if (width >= 1200) return 'epcp-w-lg';
+      if (width >= 900) return 'epcp-w-md';
+      return 'epcp-w-sm';
+    }
+    /** 切走再切回时恢复滚动位置：隐藏时 scrollTop 会被重置，因此只在可见时记录。 */
+    function useKeepScroll(ref, active) {
+      const saved = useRef(0);
+      useEffect(() => {
+        const node = ref.current;
+        if (!node) return undefined;
+        const onScroll = () => {
+          if (node.offsetParent !== null) saved.current = node.scrollTop;
+        };
+        node.addEventListener('scroll', onScroll, { passive: true });
+        return () => node.removeEventListener('scroll', onScroll);
+      }, [ref]);
+      useLayoutEffect(() => {
+        const node = ref.current;
+        if (node && active) node.scrollTop = saved.current;
+      }, [active, ref]);
+    }
+    /** 最新引用，避免事件监听里读到过期闭包。 */
+    function useLatestRef(value) {
+      const ref = useRef(value);
+      ref.current = value;
+      return ref;
+    }
 
-      const scan = async () => {
-        setBusy(true);
-        try {
-          await call('scanTodos', { force: true });
-          await load();
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        } finally {
-          setBusy(false);
-        }
-      };
+    // ---------- 图标（内联 SVG，装饰图标对读屏隐藏） ----------
+    const ICON_PATHS = {
+      work: 'M4 12h4l2 3h4l2-3h4M6 5h12l2 7v6H4v-6l2-7Z',
+      todo: 'M5 6.5A1.5 1.5 0 0 1 6.5 5h11A1.5 1.5 0 0 1 19 6.5v11A1.5 1.5 0 0 1 17.5 19h-11A1.5 1.5 0 0 1 5 17.5zM8.5 12l2.4 2.4 4.6-4.8',
+      report: 'M7 4h10a1 1 0 0 1 1 1v14.5l-3-1.8-3 1.8-3-1.8-3 1.8V5a1 1 0 0 1 1-1ZM9.5 9h5M9.5 12.5h5',
+      audit: 'M12 3l7 3v5.5c0 4.2-2.9 7.6-7 9-4.1-1.4-7-4.8-7-9V6l7-3ZM12 8.5V12l2.5 1.5',
+      settings: 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6ZM19 12a7 7 0 0 0-.12-1.24l2.02-1.58-2-3.46-2.42 1a7 7 0 0 0-2.02-1.18L14 3h-4l-.46 2.54a7 7 0 0 0-2.02 1.18l-2.42-1-2 3.46 2.02 1.58A7 7 0 0 0 5 12c0 .42.04.84.12 1.24l-2.02 1.58 2 3.46 2.42-1a7 7 0 0 0 2.02 1.18L10 21h4l.46-2.54a7 7 0 0 0 2.02-1.18l2.42 1 2-3.46-2.02-1.58c.08-.4.12-.82.12-1.24Z',
+      chat: 'M5 5.5h14A1.5 1.5 0 0 1 20.5 7v8a1.5 1.5 0 0 1-1.5 1.5H10l-4.5 3.5v-3.5H5A1.5 1.5 0 0 1 3.5 15V7A1.5 1.5 0 0 1 5 5.5Z',
+      search: 'M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM15.5 15.5 20 20',
+      sync: 'M4.5 9a8 8 0 0 1 13.5-2.5L20 8.5M20 4v4.5h-4.5M19.5 15a8 8 0 0 1-13.5 2.5L4 15.5M4 20v-4.5h4.5',
+      close: 'M6 6l12 12M18 6L6 18',
+      down: 'M7 10l5 5 5-5',
+      right: 'M10 7l5 5-5 5',
+      left: 'M14 7l-5 5 5 5',
+      check: 'M5 12.5l4.5 4.5L19 7',
+      alert: 'M12 4l9 16H3l9-16ZM12 10v4.5M12 17.5v.01',
+      info: 'M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16ZM12 11v5M12 8v.01',
+      error: 'M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16ZM9 9l6 6M15 9l-6 6',
+      send: 'M4 12l16-8-6 16-2.5-6.5L4 12Z',
+      save: 'M5 5h11l3 3v11H5zM8 5v5h7V5M8 19v-6h8v6',
+      eye: 'M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12ZM12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Z',
+      restore: 'M4 9a8 8 0 1 1 3 9M4 4v5h5',
+      trash: 'M5 7h14M9 7V5h6v2M7 7l1 13h8l1-13M10.5 11v5M13.5 11v5',
+      copy: 'M9 9h10v10H9zM15 9V5H5v10h4',
+      external: 'M14 5h5v5M19 5l-8 8M17 14v5H5V7h5',
+      plus: 'M12 5v14M5 12h14',
+      user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4.5 20a7.5 7.5 0 0 1 15 0',
+      code: 'M9 7l-5 5 5 5M15 7l5 5-5 5',
+      clock: 'M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16ZM12 8v4.5l3 1.8',
+      flag: 'M6 4v16M6 5h11l-2 3.5L17 12H6',
+      sparkles: 'M12 4l1.6 4.4L18 10l-4.4 1.6L12 16l-1.6-4.4L6 10l4.4-1.6L12 4ZM18.5 15l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2Z',
+      download: 'M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19h14',
+      link: 'M10 14a4 4 0 0 1 0-5.7l2.3-2.3a4 4 0 1 1 5.7 5.7L16.5 13M14 10a4 4 0 0 1 0 5.7l-2.3 2.3a4 4 0 1 1-5.7-5.7L7.5 11',
+      collapse: 'M4 5h16v14H4zM10 5v14',
+      filter: 'M4 6h16M7 12h10M10 18h4',
+      bell: 'M12 4a5 5 0 0 0-5 5v4l-2 3h14l-2-3V9a5 5 0 0 0-5-5ZM10 19a2 2 0 0 0 4 0',
+      shield: 'M12 3l7 3v5.5c0 4.2-2.9 7.6-7 9-4.1-1.4-7-4.8-7-9V6l7-3Z',
+      dot: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z'
+    };
+    function Icon(props) {
+      const path = ICON_PATHS[props.name];
+      if (!path) return null;
+      const size = props.size || 16;
+      return h('svg', {
+        className: 'epcp-icon' + (props.className ? ' ' + props.className : ''),
+        width: size,
+        height: size,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: props.weight || 1.8,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+        focusable: 'false'
+      }, h('path', { d: path }));
+    }
 
-      const dismiss = async (todo) => {
-        try {
-          const days = Number(dismissDays);
-          await call('dismissTodo', {
-            todoId: todo.id,
-            scope: 'conversation',
-            days,
-            reason: dismissReason
-          });
-          await load();
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      };
+    // ---------- 设计令牌与组件样式 ----------
+    const CSS = `
+/* 变量与底色：整页不透明，壁纸插件下也不透底 */
+.epcp-page{position:relative;isolation:isolate;height:100%;width:100%;display:flex;flex-direction:column;overflow:hidden;
+  --epcp-s1:4px;--epcp-s2:8px;--epcp-s3:12px;--epcp-s4:16px;--epcp-s5:20px;--epcp-s6:24px;--epcp-s8:32px;
+  --epcp-bg:var(--dsw-alias-bg-layer-1,#f4f5f7);
+  --epcp-surface:var(--dsw-alias-bg-layer-2,#ffffff);
+  --epcp-subtle:rgba(15,23,42,.05);
+  --epcp-subtle-strong:rgba(15,23,42,.09);
+  --epcp-text:var(--dsw-alias-label-primary,#1f2328);
+  --epcp-text-2:var(--dsw-alias-label-secondary,#525b66);
+  --epcp-text-3:var(--dsw-alias-label-tertiary,#6c7681);
+  --epcp-border:var(--dsw-alias-border-l1,#d9dee4);
+  --epcp-brand:var(--dsw-alias-brand-primary,#315efb);
+  --epcp-danger:var(--dsw-alias-state-error-primary,#c9372c);
+  --epcp-warning:var(--dsw-alias-state-warn-primary,#b25e09);
+  --epcp-success:var(--dsw-alias-state-success-primary,#1f7a33);
+  --epcp-brand-soft:rgba(49,94,251,.1);
+  --epcp-shadow:0 8px 24px rgba(15,23,42,.16),0 2px 6px rgba(15,23,42,.08);
+  background:var(--epcp-bg);color:var(--epcp-text);
+  font-family:"PingFang SC","HarmonyOS Sans SC","Microsoft YaHei",system-ui,-apple-system,"Segoe UI",sans-serif;
+  font-size:14px;line-height:22px;-webkit-font-smoothing:antialiased;
+}
+@supports (color:color-mix(in srgb,red 10%,blue)){
+  .epcp-page{--epcp-subtle:color-mix(in srgb,var(--epcp-text) 5%,var(--epcp-surface));
+    --epcp-subtle-strong:color-mix(in srgb,var(--epcp-text) 10%,var(--epcp-surface));
+    --epcp-brand-soft:color-mix(in srgb,var(--epcp-brand) 12%,var(--epcp-surface));}
+}
+.epcp-page[hidden]{display:none!important}
+.epcp-page *{box-sizing:border-box}
+.epcp-page button,.epcp-page input,.epcp-page select,.epcp-page textarea{font:inherit;color:inherit}
+.epcp-page button{cursor:pointer}
+.epcp-page :focus-visible{outline:2px solid var(--epcp-brand);outline-offset:2px;border-radius:4px}
+.epcp-page ::selection{background:var(--epcp-brand-soft)}
+.epcp-srOnly{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 
-      const restore = async (todo) => {
-        try {
-          await call('restoreTodo', { todoId: todo.id });
-          await load();
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      };
+/* 骨架 */
+.epcp-shell{flex:1;min-height:0;display:flex;align-items:stretch}
+.epcp-sidenav{width:184px;flex:0 0 auto;display:flex;flex-direction:column;gap:2px;padding:12px 8px;
+  border-right:1px solid var(--epcp-border);background:var(--epcp-bg)}
+.epcp-navBtn{display:flex;align-items:center;gap:10px;height:36px;padding:0 10px;border:0;border-radius:6px;
+  background:transparent;color:var(--epcp-text-2);text-align:left;font-size:13px;line-height:20px;transition:background 120ms,color 120ms}
+.epcp-navBtn:hover{background:var(--epcp-subtle);color:var(--epcp-text)}
+.epcp-navBtn[aria-current="page"]{background:var(--epcp-brand-soft);color:var(--epcp-brand);font-weight:600}
+.epcp-navBtn .epcp-icon{flex:0 0 auto}
+.epcp-navLabel{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.epcp-navCount{min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--epcp-brand);color:#fff;
+  font-size:12px;line-height:18px;text-align:center;font-variant-numeric:tabular-nums}
+.epcp-navFoot{margin-top:auto;padding:10px 10px 4px;border-top:1px solid var(--epcp-border);display:flex;flex-direction:column;gap:4px}
+.epcp-navFootText{font-size:12px;line-height:18px;color:var(--epcp-text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.epcp-navStatus{display:flex;align-items:center;gap:6px;font-size:12px;line-height:18px;color:var(--epcp-text-2)}
 
-      const loadSuppressions = async () => {
-        try {
-          setSuppressions(await call('listSuppressions'));
-          setShowSupp(true);
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      };
+/* 主区 */
+.epcp-main{flex:1;min-width:0;display:flex;flex-direction:column;background:var(--epcp-surface)}
+.epcp-header{height:48px;flex:0 0 auto;display:flex;align-items:center;gap:12px;padding:0 16px;
+  border-bottom:1px solid var(--epcp-border);background:var(--epcp-surface)}
+.epcp-headerText{display:flex;align-items:baseline;gap:10px;min-width:0}
+.epcp-headerTitle{font-size:14px;font-weight:600;white-space:nowrap}
+.epcp-headerSub{font-size:12px;color:var(--epcp-text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.epcp-headerActions{margin-left:auto;display:flex;align-items:center;gap:8px}
+.epcp-content{flex:1;min-height:0;display:flex;flex-direction:column}
+.epcp-contentPane{flex:1;min-height:0;display:flex;flex-direction:column}
+.epcp-workBar{flex:0 0 auto;display:flex;align-items:center;gap:12px;padding:8px 12px;border-bottom:1px solid var(--epcp-border);background:var(--epcp-surface)}
+.epcp-workBarText{display:flex;flex-direction:column;gap:0;min-width:0}
+.epcp-workBarTitle{font-size:13px;line-height:20px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.epcp-w-sm .epcp-workBar{padding:6px 8px}
+.epcp-connState{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border-radius:14px;
+  background:var(--epcp-subtle);font-size:12px;color:var(--epcp-text-2);white-space:nowrap}
+.epcp-footBar{flex:0 0 auto;display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding:6px 16px;
+  border-top:1px solid var(--epcp-border);font-size:12px;line-height:18px;color:var(--epcp-text-3);background:var(--epcp-surface)}
 
-      return h('div', null,
-        h('div', { className: 'epcp-toolbar' },
-          h('select', { className: 'epcp-select', value: status, onChange: (e) => setStatus(e.target.value) },
-            h('option', { value: 'open' }, '未完成'),
-            h('option', { value: 'new' }, '新待办'),
-            h('option', { value: 'in_progress' }, '办理中'),
-            h('option', { value: 'dismissed' }, '已忽略'),
-            h('option', { value: 'all' }, '全部')
-          ),
-          h('select', { className: 'epcp-select', value: priority, onChange: (e) => setPriority(e.target.value) },
-            h('option', { value: 'all' }, '全部优先级'),
-            h('option', { value: 'high' }, '高'),
-            h('option', { value: 'normal' }, '普通'),
-            h('option', { value: 'low' }, '低')
-          ),
-          h(Field, { label: '忽略' },
-            h('select', { className: 'epcp-select', value: dismissDays, onChange: (e) => setDismissDays(e.target.value) },
-              h('option', { value: '1' }, '24 小时'),
-              h('option', { value: '7' }, '7 天'),
-              h('option', { value: '0' }, '永久')
-            ),
-            h('select', { className: 'epcp-select', value: dismissReason, onChange: (e) => setDismissReason(e.target.value) },
-              ['已处理', '不相关', '已在别处跟进', '误判', '暂不处理'].map((item) => h('option', { key: item, value: item }, item))
-            )
-          ),
-          h('span', { className: 'epcp-spacer', style: { flex: 1 } }),
-          h(Btn, { onClick: load, disabled: busy }, '刷新'),
-          h(Btn, { onClick: scan, disabled: busy, variant: 'primary' }, busy ? '扫描中…' : '扫描待办'),
-          h(Btn, { onClick: loadSuppressions }, '忽略管理')
-        ),
-        error ? h('div', { className: 'epcp-error' }, error) : null,
-        showSupp
-          ? h('div', { className: 'epcp-card' },
-              h('div', { className: 'epcp-card-head' },
-                h('span', { className: 'epcp-card-title' }, '忽略规则'),
-                h('span', { className: 'epcp-spacer', style: { flex: 1 } }),
-                h(Btn, { onClick: () => setShowSupp(false) }, '关闭')
-              ),
-              suppressions.length
-                ? suppressions.map((item) => h('div', { key: item.id, className: 'epcp-item' },
-                    h('div', null, `${scopeLabel(item.scope)}：${item.scopeValue || item.keywords || ''}`),
-                    h('div', { className: 'epcp-meta' }, `${item.reason || ''} · ${item.expiresAt ? `到期 ${fmtTime(item.expiresAt)}` : '永久'} · ${item.active ? '生效中' : '已过期'}`),
-                    h(Btn, { onClick: async () => { await call('deleteSuppression', { id: item.id }); await loadSuppressions(); } }, '撤销')
-                  ))
-                : h(Empty, null, '没有忽略规则')
-            )
-          : null,
-        !items.length && !busy ? h(Empty, null, '没有待办，点「扫描待办」生成') : null,
-        items.map((todo) => h('div', { key: todo.id, className: 'epcp-card' },
-          h('div', { className: 'epcp-card-head' },
-            h('span', { className: 'epcp-card-title' }, todo.title),
-            todo.priority === 'high' ? h('span', { className: 'epcp-tag epcp-tag-high' }, '高') : null,
-            h('span', { className: 'epcp-tag' }, todo.category || 'other'),
-            todo.project ? h('span', { className: 'epcp-tag epcp-tag-ok' }, projectName((props.config && props.config.projects) || [], todo.project)) : null,
-            h('span', { className: 'epcp-spacer', style: { flex: 1 } }),
-            h('span', { className: 'epcp-meta' }, `${todo.conversationTitle || todo.conversationId} · ${fmtTime(todo.createdAt)}`)
-          ),
-          h('div', { className: 'epcp-preview' }, todo.summary),
-          todo.ask ? h('div', { className: 'epcp-meta' }, `建议追问：${todo.ask}`) : null,
-          h('div', { className: 'epcp-toolbar', style: { marginTop: '8px', marginBottom: 0 } },
-            h(Btn, { variant: 'primary', onClick: () => props.onCreateCaseFromTodo(todo) }, '去办理'),
-            h(Btn, { onClick: () => dismiss(todo) }, '忽略'),
-            h(Btn, { onClick: () => restore(todo) }, '恢复'),
-            h('span', { className: 'epcp-meta' }, `置信度 ${(Number(todo.confidence || 0) * 100).toFixed(0)}%`)
-          )
+/* 页面 / 分栏 */
+.epcp-pageScroll{flex:1;min-height:0;overflow:auto;padding:20px 24px 32px}
+.epcp-w-md .epcp-pageScroll,.epcp-w-sm .epcp-pageScroll{padding:14px 16px 24px}
+.epcp-pageHead{display:flex;align-items:flex-start;gap:16px;margin-bottom:16px}
+.epcp-pageTitle{margin:0;font-size:20px;line-height:28px;font-weight:600}
+.epcp-pageSub{margin:2px 0 0;font-size:12px;line-height:18px;color:var(--epcp-text-3)}
+.epcp-pageHeadActions{margin-left:auto;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.epcp-split{flex:1;min-height:0;display:flex;align-items:stretch}
+.epcp-pane{display:flex;flex-direction:column;min-height:0;min-width:0;background:var(--epcp-surface)}
+.epcp-pane + .epcp-pane{border-left:1px solid var(--epcp-border)}
+.epcp-paneHead{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid var(--epcp-border)}
+.epcp-paneTitle{font-size:15px;line-height:22px;font-weight:600;display:flex;align-items:center;gap:8px;min-width:0}
+.epcp-paneSub{font-size:12px;line-height:18px;color:var(--epcp-text-3)}
+.epcp-paneBody{flex:1;min-height:0;overflow:auto;padding:8px 10px 16px}
+.epcp-paneBody.is-flush{padding:0}
+.epcp-paneFoot{flex:0 0 auto;padding:10px 14px;border-top:1px solid var(--epcp-border);background:var(--epcp-surface)}
+.epcp-paneActions{margin-left:auto;display:flex;align-items:center;gap:6px}
+.epcp-queue{width:360px;flex:0 0 auto}
+.epcp-queueCase{width:280px;flex:0 0 auto}
+.epcp-detail{flex:1;min-width:0}
+
+/* 筛选区 */
+.epcp-filters{flex:0 0 auto;display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-bottom:1px solid var(--epcp-border)}
+.epcp-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.epcp-grow{flex:1;min-width:0}
+
+/* 按钮 */
+.epcp-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 12px;
+  border:1px solid var(--epcp-border);border-radius:6px;background:var(--epcp-surface);color:var(--epcp-text);
+  font-size:13px;line-height:20px;white-space:nowrap;transition:background 120ms,border-color 120ms,color 120ms}
+.epcp-btn:hover:not(:disabled){background:var(--epcp-subtle)}
+.epcp-btn:active:not(:disabled){background:var(--epcp-subtle-strong)}
+.epcp-btn:disabled{opacity:.5;cursor:not-allowed}
+.epcp-btn.is-primary{background:var(--epcp-brand);border-color:var(--epcp-brand);color:#fff;font-weight:500}
+.epcp-btn.is-primary:hover:not(:disabled){background:var(--epcp-brand);filter:brightness(.96)}
+.epcp-btn.is-danger{color:var(--epcp-danger);border-color:var(--epcp-border);background:var(--epcp-surface)}
+.epcp-btn.is-danger:hover:not(:disabled){background:var(--epcp-subtle);border-color:var(--epcp-danger)}
+.epcp-btn.is-ghost{background:transparent;border-color:transparent}
+.epcp-btn.is-ghost:hover:not(:disabled){background:var(--epcp-subtle)}
+.epcp-btn.is-sm{height:26px;padding:0 8px;font-size:12px;line-height:18px}
+.epcp-btn.is-block{width:100%}
+.epcp-iconBtn{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;padding:0;
+  border:1px solid transparent;border-radius:6px;background:transparent;color:var(--epcp-text-2);transition:background 120ms,color 120ms}
+.epcp-iconBtn:hover:not(:disabled){background:var(--epcp-subtle);color:var(--epcp-text)}
+.epcp-iconBtn:disabled{opacity:.45;cursor:not-allowed}
+.epcp-iconBtn.is-active{background:var(--epcp-brand-soft);color:var(--epcp-brand)}
+.epcp-iconBtn.is-sm{width:26px;height:26px}
+
+/* 分段 / 输入 */
+.epcp-seg{display:inline-flex;padding:2px;gap:2px;border-radius:8px;background:var(--epcp-subtle)}
+.epcp-segBtn{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 12px;border:0;border-radius:6px;
+  background:transparent;color:var(--epcp-text-2);font-size:13px;line-height:20px}
+.epcp-segBtn[aria-pressed="true"]{background:var(--epcp-surface);color:var(--epcp-text);font-weight:600;box-shadow:0 1px 2px rgba(15,23,42,.12)}
+.epcp-segBtn:hover{color:var(--epcp-text)}
+.epcp-segCount{font-size:12px;color:var(--epcp-text-3);font-variant-numeric:tabular-nums}
+.epcp-field{display:flex;flex-direction:column;gap:4px;font-size:12px;line-height:18px;color:var(--epcp-text-2)}
+.epcp-fieldLabel{font-weight:500;display:inline-flex;align-items:center;gap:4px}
+.epcp-fieldHint{color:var(--epcp-text-3)}
+.epcp-fieldError{color:var(--epcp-danger)}
+.epcp-req{color:var(--epcp-danger)}
+.epcp-input,.epcp-select{height:32px;padding:0 10px;border:1px solid var(--epcp-border);border-radius:6px;
+  background:var(--epcp-surface);color:var(--epcp-text);font-size:13px;line-height:20px;min-width:0}
+.epcp-select{padding-right:6px;max-width:100%}
+.epcp-input:hover,.epcp-select:hover{border-color:var(--epcp-text-3)}
+.epcp-input:disabled,.epcp-select:disabled{background:var(--epcp-subtle);color:var(--epcp-text-3);cursor:not-allowed}
+.epcp-input.is-wide{width:220px}
+.epcp-input.is-block{width:100%}
+.epcp-check{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:18px;color:var(--epcp-text-2);cursor:pointer}
+.epcp-check input{width:15px;height:15px;margin:0;accent-color:var(--epcp-brand)}
+.epcp-textarea{width:100%;min-height:200px;padding:10px 12px;border:1px solid var(--epcp-border);border-radius:6px;
+  background:var(--epcp-surface);color:var(--epcp-text);font-size:14px;line-height:22px;resize:vertical;box-sizing:border-box}
+.epcp-textarea.is-mono{font-family:"Cascadia Code",SFMono-Regular,Consolas,ui-monospace,monospace;font-size:13px;line-height:21px}
+.epcp-textarea:focus{border-color:var(--epcp-brand)}
+
+/* 文本 */
+.epcp-mono{font-family:"Cascadia Code",SFMono-Regular,Consolas,ui-monospace,monospace;font-size:12px;line-height:20px}
+.epcp-meta{font-size:12px;line-height:18px;color:var(--epcp-text-3)}
+.epcp-bodyText{font-size:14px;line-height:22px;white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal}
+.epcp-clamp2{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.epcp-clamp3{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.epcp-strong{font-weight:600}
+
+/* 徽标 */
+.epcp-badge{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;border-radius:4px;
+  background:var(--epcp-subtle);color:var(--epcp-text-2);font-size:12px;line-height:18px;white-space:nowrap}
+.epcp-badge.is-brand{background:var(--epcp-brand-soft);color:var(--epcp-brand)}
+.epcp-badge.is-success{background:rgba(31,122,51,.12);color:var(--epcp-success)}
+.epcp-badge.is-warning{background:rgba(178,94,9,.14);color:var(--epcp-warning)}
+.epcp-badge.is-danger{background:rgba(201,55,44,.12);color:var(--epcp-danger)}
+@supports (color:color-mix(in srgb,red 10%,blue)){
+  .epcp-badge.is-success{background:color-mix(in srgb,var(--epcp-success) 14%,var(--epcp-surface))}
+  .epcp-badge.is-warning{background:color-mix(in srgb,var(--epcp-warning) 16%,var(--epcp-surface))}
+  .epcp-badge.is-danger{background:color-mix(in srgb,var(--epcp-danger) 14%,var(--epcp-surface))}
+}
+.epcp-dot{width:7px;height:7px;border-radius:50%;background:var(--epcp-text-3);flex:0 0 auto}
+.epcp-dot.is-on{background:var(--epcp-success)}
+.epcp-dot.is-off{background:var(--epcp-danger)}
+.epcp-dot.is-idle{background:var(--epcp-warning)}
+
+/* 提示 */
+.epcp-alert{display:flex;gap:10px;padding:10px 12px;border:1px solid var(--epcp-border);border-left-width:3px;
+  border-radius:6px;background:var(--epcp-subtle);font-size:13px;line-height:20px;color:var(--epcp-text)}
+.epcp-alert + .epcp-alert{margin-top:8px}
+.epcp-alert.is-info{border-left-color:var(--epcp-brand);background:var(--epcp-brand-soft)}
+.epcp-alert.is-success{border-left-color:var(--epcp-success)}
+.epcp-alert.is-warning{border-left-color:var(--epcp-warning)}
+.epcp-alert.is-error{border-left-color:var(--epcp-danger)}
+.epcp-alertIcon{flex:0 0 auto;margin-top:2px}
+.epcp-alert.is-info .epcp-alertIcon{color:var(--epcp-brand)}
+.epcp-alert.is-success .epcp-alertIcon{color:var(--epcp-success)}
+.epcp-alert.is-warning .epcp-alertIcon{color:var(--epcp-warning)}
+.epcp-alert.is-error .epcp-alertIcon{color:var(--epcp-danger)}
+.epcp-alertBody{flex:1;min-width:0}
+.epcp-alertTitle{font-weight:600;margin-bottom:2px}
+.epcp-alertActions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.epcp-notice{margin-top:12px}
+
+/* 空态 / 骨架 / 加载 */
+.epcp-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
+  padding:36px 20px;text-align:center;color:var(--epcp-text-3)}
+.epcp-emptyIcon{color:var(--epcp-text-3);opacity:.8;margin-bottom:2px}
+.epcp-emptyTitle{font-size:14px;line-height:22px;font-weight:600;color:var(--epcp-text-2)}
+.epcp-emptyDesc{font-size:12px;line-height:18px;max-width:320px}
+.epcp-emptyAction{margin-top:8px}
+.epcp-skel{height:14px;border-radius:4px;background:var(--epcp-subtle-strong);margin-bottom:10px;
+  animation:epcpPulse 1.4s ease-in-out infinite}
+.epcp-skel.is-title{height:20px;width:45%}
+.epcp-skel.is-short{width:60%}
+@keyframes epcpPulse{0%,100%{opacity:.55}50%{opacity:1}}
+.epcp-spinner{display:inline-block;width:14px;height:14px;border-radius:50%;
+  border:2px solid var(--epcp-subtle-strong);border-top-color:var(--epcp-brand);animation:epcpSpin .8s linear infinite;flex:0 0 auto}
+.epcp-btn.is-primary .epcp-spinner{border-color:rgba(255,255,255,.4);border-top-color:#fff}
+@keyframes epcpSpin{to{transform:rotate(360deg)}}
+
+/* 列表项 */
+.epcp-list{display:flex;flex-direction:column;gap:4px}
+.epcp-item{position:relative;display:flex;flex-direction:column;gap:4px;padding:10px 12px;border:1px solid transparent;
+  border-radius:6px;background:transparent;text-align:left;width:100%;transition:background 120ms}
+.epcp-item + .epcp-item{border-top-color:var(--epcp-border)}
+.epcp-item:hover{background:var(--epcp-subtle)}
+.epcp-item[aria-selected="true"]{background:var(--epcp-brand-soft);border-color:var(--epcp-brand-soft)}
+.epcp-item[aria-selected="true"]::before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:2px;
+  border-radius:2px;background:var(--epcp-brand)}
+.epcp-itemHead{display:flex;align-items:center;gap:8px;min-width:0}
+.epcp-itemTitle{flex:1;min-width:0;font-size:13px;line-height:20px;font-weight:600;overflow:hidden;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.epcp-itemTime{flex:0 0 auto;font-size:12px;line-height:18px;color:var(--epcp-text-3);font-variant-numeric:tabular-nums}
+.epcp-itemPreview{font-size:13px;line-height:20px;color:var(--epcp-text-2);display:-webkit-box;
+  -webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.epcp-itemTags{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:2px}
+.epcp-itemTail{display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap}
+
+/* 详情块 */
+.epcp-detailHead{padding:14px 16px;border-bottom:1px solid var(--epcp-border);display:flex;flex-direction:column;gap:6px}
+.epcp-detailTitle{margin:0;font-size:16px;line-height:24px;font-weight:600;overflow-wrap:anywhere}
+.epcp-detailMeta{display:flex;flex-wrap:wrap;gap:6px 10px;font-size:12px;line-height:18px;color:var(--epcp-text-3)}
+.epcp-detailBody{flex:1;min-height:0;overflow:auto;padding:14px 16px 24px;display:flex;flex-direction:column;gap:12px}
+.epcp-section{display:flex;flex-direction:column;gap:6px}
+.epcp-sectionTitle{font-size:13px;line-height:20px;font-weight:600;display:flex;align-items:center;gap:6px}
+.epcp-sectionSub{font-size:12px;line-height:18px;color:var(--epcp-text-3);font-weight:400}
+.epcp-quote{padding:10px 12px;border-radius:6px;background:var(--epcp-subtle);font-size:14px;line-height:22px;
+  white-space:pre-wrap;overflow-wrap:anywhere;color:var(--epcp-text-2)}
+.epcp-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+
+/* 时间线 */
+.epcp-timeline{display:flex;flex-direction:column;gap:0;padding:4px 0 8px}
+.epcp-msg{display:grid;grid-template-columns:32px 1fr;gap:10px;padding:10px 16px;border-bottom:1px solid var(--epcp-border)}
+.epcp-msg:last-child{border-bottom:0}
+.epcp-msgAvatar{width:28px;height:28px;border-radius:50%;background:var(--epcp-subtle-strong);color:var(--epcp-text-2);
+  display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600}
+.epcp-msg.isMine .epcp-msgAvatar{background:var(--epcp-brand-soft);color:var(--epcp-brand)}
+.epcp-msgMain{min-width:0}
+.epcp-msgMeta{display:flex;align-items:baseline;gap:8px;font-size:12px;line-height:18px;color:var(--epcp-text-3)}
+.epcp-msgWho{font-weight:600;color:var(--epcp-text-2);font-size:13px;line-height:20px}
+.epcp-msg.isMine .epcp-msgWho{color:var(--epcp-brand)}
+.epcp-msgText{margin-top:2px;font-size:14px;line-height:22px;white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal}
+.epcp-msgText.is-code{font-family:"Cascadia Code",SFMono-Regular,Consolas,ui-monospace,monospace;font-size:13px;line-height:21px;
+  background:var(--epcp-subtle);border-radius:6px;padding:8px 10px;margin-top:4px;max-height:320px;overflow:auto}
+.epcp-msgMore{margin-top:4px;padding:0;border:0;background:transparent;color:var(--epcp-brand);font-size:12px;line-height:18px}
+.epcp-dayDivider{display:flex;align-items:center;gap:10px;padding:10px 16px 4px;font-size:12px;line-height:18px;color:var(--epcp-text-3)}
+.epcp-dayDivider::after{content:"";flex:1;height:1px;background:var(--epcp-border)}
+
+/* 证据 */
+.epcp-evidence{padding:8px 0}
+.epcp-evidenceItem{display:flex;flex-direction:column;gap:4px;padding:8px 14px;border-bottom:1px solid var(--epcp-border)}
+.epcp-evidenceItem:last-child{border-bottom:0}
+.epcp-evidenceLoc{font-size:12px;line-height:20px;color:var(--epcp-brand);overflow-wrap:anywhere;word-break:normal;
+  font-family:"Cascadia Code",SFMono-Regular,Consolas,ui-monospace,monospace}
+.epcp-evidenceText{font-family:"Cascadia Code",SFMono-Regular,Consolas,ui-monospace,monospace;font-size:12px;line-height:20px;
+  color:var(--epcp-text-2);white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:6;
+  -webkit-box-orient:vertical;overflow:hidden}
+.epcp-evidenceText.is-open{display:block;-webkit-line-clamp:initial}
+.epcp-countLine{font-size:12px;line-height:18px;color:var(--epcp-text-3);padding:8px 14px}
+
+/* 草稿 */
+.epcp-draftBar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 14px;
+  border-bottom:1px solid var(--epcp-border);background:var(--epcp-surface)}
+.epcp-draftStatus{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:18px;color:var(--epcp-text-3)}
+.epcp-draftStatus.is-dirty{color:var(--epcp-warning)}
+.epcp-draftStatus.is-error{color:var(--epcp-danger)}
+.epcp-draftStatus.is-saved{color:var(--epcp-success)}
+.epcp-editor{flex:1;min-height:0;display:flex;flex-direction:column;padding:10px 14px;gap:8px}
+.epcp-editor .epcp-textarea{flex:1;min-height:320px;max-height:100%}
+.epcp-send{display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--epcp-border);padding:10px 14px}
+.epcp-sendTarget{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;line-height:20px}
+.epcp-sendTargetLabel{color:var(--epcp-text-3);font-size:12px}
+.epcp-receipt{padding:8px 10px;border-radius:6px;background:rgba(31,122,51,.1);color:var(--epcp-success);
+  font-size:12px;line-height:18px;overflow-wrap:anywhere}
+@supports (color:color-mix(in srgb,red 10%,blue)){
+  .epcp-receipt{background:color-mix(in srgb,var(--epcp-success) 12%,var(--epcp-surface))}
+}
+
+/* 三栏办理 */
+.epcp-caseCols{flex:1;min-height:0;display:flex;align-items:stretch}
+.epcp-caseCol{display:flex;flex-direction:column;min-height:0;min-width:0}
+.epcp-caseCol + .epcp-caseCol{border-left:1px solid var(--epcp-border)}
+.epcp-caseCol.is-source{width:clamp(300px,26%,360px);flex:0 0 auto}
+.epcp-caseCol.is-evidence{width:clamp(280px,24%,340px);flex:0 0 auto}
+.epcp-caseCol.is-draft{flex:1;min-width:480px}
+.epcp-caseColHead{flex:0 0 auto;height:42px;display:flex;align-items:center;gap:8px;padding:0 14px;
+  border-bottom:1px solid var(--epcp-border);background:var(--epcp-surface)}
+.epcp-caseColTitle{font-size:13px;line-height:20px;font-weight:600;display:flex;align-items:center;gap:6px}
+.epcp-caseColSub{font-size:12px;line-height:18px;color:var(--epcp-text-3);margin-left:auto}
+.epcp-caseBody{flex:1;min-height:0;overflow:auto}
+
+/* 描述列表 */
+.epcp-dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px 20px;margin:0}
+.epcp-dlItem{display:flex;flex-direction:column;gap:2px;min-width:0}
+.epcp-dlLabel{font-size:12px;line-height:18px;color:var(--epcp-text-3)}
+.epcp-dlValue{font-size:13px;line-height:20px;overflow-wrap:anywhere}
+
+/* 卡片 */
+.epcp-card{border:1px solid var(--epcp-border);border-radius:8px;background:var(--epcp-surface);
+  padding:14px 16px;display:flex;flex-direction:column;gap:10px}
+.epcp-card + .epcp-card{margin-top:12px}
+.epcp-cardHead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.epcp-cardTitle{font-size:15px;line-height:22px;font-weight:600}
+.epcp-cardDesc{font-size:12px;line-height:18px;color:var(--epcp-text-3)}
+
+/* 表格 */
+.epcp-tableWrap{overflow:auto;border:1px solid var(--epcp-border);border-radius:8px;background:var(--epcp-surface)}
+.epcp-table{width:100%;border-collapse:collapse;font-size:13px;line-height:20px}
+.epcp-table th{position:sticky;top:0;z-index:1;text-align:left;padding:8px 10px;background:var(--epcp-surface);
+  border-bottom:1px solid var(--epcp-border);font-size:12px;line-height:18px;color:var(--epcp-text-3);font-weight:600;white-space:nowrap}
+.epcp-table td{padding:8px 10px;border-bottom:1px solid var(--epcp-border);vertical-align:top;overflow-wrap:anywhere}
+.epcp-table tr:last-child td{border-bottom:0}
+.epcp-table tbody tr:hover{background:var(--epcp-subtle)}
+.epcp-table .is-num{font-variant-numeric:tabular-nums;color:var(--epcp-text-3);width:56px}
+.epcp-table .is-time{width:150px;font-variant-numeric:tabular-nums;color:var(--epcp-text-3);white-space:nowrap}
+.epcp-table .is-action{width:160px}
+.epcp-table .is-result{width:88px}
+.epcp-table .is-ops{width:72px;text-align:right}
+.epcp-table .is-target{width:280px}
+.epcp-tableDetail{background:var(--epcp-subtle);padding:10px 14px;border-radius:6px}
+.epcp-payload{font-family:"Cascadia Code",SFMono-Regular,Consolas,ui-monospace,monospace;font-size:12px;line-height:20px;
+  white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;margin:0}
+
+/* 分组 */
+.epcp-dayGroup{margin-top:16px}
+.epcp-dayGroupHead{display:flex;align-items:center;gap:10px;padding:8px 2px;border-bottom:1px solid var(--epcp-border)}
+.epcp-dayTitle{font-size:14px;line-height:22px;font-weight:600}
+.epcp-dayCount{font-size:12px;line-height:18px;color:var(--epcp-text-3)}
+.epcp-dayActions{margin-left:auto;display:flex;align-items:center;gap:6px}
+.epcp-inlineEdit{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--epcp-brand);border-radius:6px;
+  background:var(--epcp-surface)}
+
+/* 浮层 */
+.epcp-overlay{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;padding:24px;
+  background:rgba(15,23,42,.42);animation:epcpFadeIn 160ms ease-out}
+@keyframes epcpFadeIn{from{opacity:0}to{opacity:1}}
+.epcp-modal{display:flex;flex-direction:column;width:100%;max-width:560px;max-height:calc(100% - 24px);
+  border-radius:10px;background:var(--epcp-surface);box-shadow:var(--epcp-shadow);overflow:hidden;
+  animation:epcpSlideIn 180ms ease-out}
+.epcp-modal.is-wide{max-width:760px}
+.epcp-modal.is-narrow{max-width:420px}
+@keyframes epcpSlideIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.epcp-modalHead{flex:0 0 auto;display:flex;align-items:flex-start;gap:10px;padding:16px 16px 12px;border-bottom:1px solid var(--epcp-border)}
+.epcp-modalTitle{margin:0;font-size:16px;line-height:24px;font-weight:600;flex:1}
+.epcp-modalDesc{margin:2px 0 0;font-size:12px;line-height:18px;color:var(--epcp-text-3)}
+.epcp-modalBody{flex:1;min-height:0;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:12px}
+.epcp-modalFoot{flex:0 0 auto;display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;
+  border-top:1px solid var(--epcp-border);background:var(--epcp-surface)}
+.epcp-modalFoot .epcp-grow{flex:1}
+.epcp-toast{position:fixed;right:24px;bottom:24px;z-index:80;display:flex;align-items:flex-start;gap:8px;
+  max-width:420px;padding:10px 12px;border-radius:8px;background:var(--epcp-surface);border:1px solid var(--epcp-border);
+  box-shadow:var(--epcp-shadow);font-size:13px;line-height:20px;animation:epcpSlideIn 160ms ease-out}
+.epcp-toastText{flex:1;min-width:0;overflow-wrap:anywhere}
+.epcp-toast.is-error{border-color:var(--epcp-danger);color:var(--epcp-danger)}
+.epcp-toast.is-success{border-color:var(--epcp-success)}
+.epcp-toast.is-warning{border-color:var(--epcp-warning)}
+
+/* 状态边界 */
+.epcp-boundary{display:flex;flex-direction:column;gap:8px}
+.epcp-inlineLoading{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:18px;color:var(--epcp-text-3)}
+
+/* 空/加载占位在详情栏 */
+.epcp-placeholder{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;height:100%;
+  padding:32px 20px;text-align:center;color:var(--epcp-text-3);font-size:13px;line-height:20px}
+
+/* 响应式：按容器宽度降级 */
+.epcp-w-md .epcp-sidenav{width:56px;padding:10px 6px}
+.epcp-w-md .epcp-navLabel,.epcp-w-md .epcp-navCount,.epcp-w-md .epcp-navText{display:none}
+.epcp-w-md .epcp-navBtn{justify-content:center;padding:0}
+.epcp-w-md .epcp-navFoot{display:none}
+.epcp-w-md .epcp-queue{width:320px}
+.epcp-w-md .epcp-queueCase{width:240px}
+.epcp-w-md .epcp-caseCol.is-draft{min-width:0}
+.epcp-w-sm .epcp-sidenav{width:56px;padding:10px 6px}
+.epcp-w-sm .epcp-navLabel,.epcp-w-sm .epcp-navCount,.epcp-w-sm .epcp-navFoot{display:none}
+.epcp-w-sm .epcp-navBtn{justify-content:center;padding:0}
+.epcp-w-sm .epcp-headerSub{display:none}
+.epcp-w-sm .epcp-queue{width:100%}
+.epcp-w-sm .epcp-split{flex-direction:column}
+.epcp-w-sm .epcp-pane.detailOnly{display:none}
+.epcp-w-sm .epcp-queueBack{display:inline-flex}
+.epcp-w-sm .epcp-caseCol,.epcp-w-md .epcp-caseCol.is-source,.epcp-w-md .epcp-caseCol.is-evidence{width:100%;flex:1;min-width:0}
+.epcp-w-sm .epcp-caseCols,.epcp-w-md .epcp-caseCols{flex-direction:column}
+
+/* 减少动效 */
+@media (prefers-reduced-motion:reduce){
+  .epcp-overlay,.epcp-modal,.epcp-toast{animation:none}
+  .epcp-skel{animation:none;opacity:.8}
+  .epcp-spinner{animation-duration:2s}
+  .epcp-btn,.epcp-item,.epcp-navBtn{transition:none}
+}
+`;
+
+    // ---------- 基础组件 ----------
+    function Spinner(props) {
+      const size = props.size || 14;
+      return h('span', { className: 'epcp-spinner', style: { width: size + 'px', height: size + 'px' }, role: 'img', 'aria-label': props.label || '正在加载' });
+    }
+
+    function Button(props) {
+      const cls = ['epcp-btn'];
+      if (props.variant === 'primary') cls.push('is-primary');
+      if (props.variant === 'danger') cls.push('is-danger');
+      if (props.variant === 'ghost') cls.push('is-ghost');
+      if (props.size === 'sm') cls.push('is-sm');
+      if (props.block) cls.push('is-block');
+      const loading = Boolean(props.loading);
+      const label = loading && props.busyText ? props.busyText : props.children;
+      return h('button', {
+        type: 'button',
+        className: cls.join(' '),
+        disabled: Boolean(props.disabled) || loading,
+        onClick: props.onClick,
+        title: props.title,
+        'aria-label': props['aria-label'],
+        'aria-busy': loading ? 'true' : undefined,
+        ref: props.buttonRef
+      },
+        loading ? h(Spinner, { size: props.size === 'sm' ? 12 : 14 }) : (props.icon ? h(Icon, { name: props.icon, size: props.size === 'sm' ? 14 : 16 }) : null),
+        label ? h('span', null, label) : null
+      );
+    }
+
+    function IconButton(props) {
+      const cls = ['epcp-iconBtn'];
+      if (props.active) cls.push('is-active');
+      if (props.size === 'sm') cls.push('is-sm');
+      return h('button', {
+        type: 'button',
+        className: cls.join(' '),
+        onClick: props.onClick,
+        disabled: props.disabled,
+        title: props.label,
+        'aria-label': props.label,
+        'aria-pressed': props.pressed === undefined ? undefined : (props.pressed ? 'true' : 'false')
+      }, h(Icon, { name: props.icon, size: props.iconSize || 16 }));
+    }
+
+    function Segmented(props) {
+      return h('div', { className: 'epcp-seg', role: 'group', 'aria-label': props.label },
+        (props.options || []).map((option) => h('button', {
+          key: option.value,
+          type: 'button',
+          className: 'epcp-segBtn',
+          'aria-pressed': props.value === option.value ? 'true' : 'false',
+          onClick: () => props.onChange(option.value)
+        },
+          option.icon ? h(Icon, { name: option.icon, size: 14 }) : null,
+          h('span', null, option.label),
+          option.count !== undefined && option.count !== null ? h('span', { className: 'epcp-segCount' }, option.count) : null
         ))
       );
     }
 
-    function scopeLabel(scope) {
-      return { todo: '单条待办', conversation: '整个会话', topic: '关键词', sender: '发送人' }[scope] || scope;
+    function Field(props) {
+      const idRef = useRef('epcp-field-' + Math.random().toString(36).slice(2, 8));
+      const id = props.id || idRef.current;
+      return h('label', { className: 'epcp-field', htmlFor: id },
+        props.label ? h('span', { className: 'epcp-fieldLabel' }, props.label, props.required ? h('span', { className: 'epcp-req', 'aria-hidden': 'true' }, '*') : null) : null,
+        h('span', { id: id }, props.children),
+        props.hint ? h('span', { className: 'epcp-fieldHint' }, props.hint) : null,
+        props.error ? h('span', { className: 'epcp-fieldError' }, props.error) : null
+      );
     }
 
-    // ---------- 任务清单 ----------
-    function ReportTab(props) {
-      const [report, setReport] = useState(props.report || null);
+    function Badge(props) {
+      const cls = ['epcp-badge'];
+      if (props.tone && props.tone !== 'neutral') cls.push('is-' + props.tone);
+      return h('span', { className: cls.join(' ') },
+        props.icon ? h(Icon, { name: props.icon, size: 12 }) : null,
+        props.children
+      );
+    }
+
+    function InlineAlert(props) {
+      const tone = props.tone || 'info';
+      const iconName = tone === 'success' ? 'check' : tone === 'warning' ? 'alert' : tone === 'error' ? 'error' : 'info';
+      return h('div', { className: 'epcp-alert is-' + tone, role: tone === 'error' ? 'alert' : 'status' },
+        h('span', { className: 'epcp-alertIcon' }, h(Icon, { name: iconName, size: 16 })),
+        h('div', { className: 'epcp-alertBody' },
+          props.title ? h('div', { className: 'epcp-alertTitle' }, props.title) : null,
+          props.children ? h('div', null, props.children) : null,
+          props.actions ? h('div', { className: 'epcp-alertActions' }, props.actions) : null
+        )
+      );
+    }
+
+    function EmptyState(props) {
+      return h('div', { className: 'epcp-empty' },
+        h('span', { className: 'epcp-emptyIcon' }, h(Icon, { name: props.icon || 'chat', size: 24 })),
+        props.title ? h('div', { className: 'epcp-emptyTitle' }, props.title) : null,
+        props.description ? h('div', { className: 'epcp-emptyDesc' }, props.description) : null,
+        props.action ? h('div', { className: 'epcp-emptyAction' }, props.action) : null
+      );
+    }
+
+    function Skeleton(props) {
+      const rows = props.rows || 3;
+      return h('div', { className: 'epcp-boundary', 'aria-hidden': 'true' },
+        Array.from({ length: rows }).map((_, index) => h('div', {
+          key: index,
+          className: 'epcp-skel' + (index === 0 ? ' is-title' : index === rows - 1 ? ' is-short' : '')
+        })),
+        h('span', { className: 'epcp-srOnly' }, props.label || '正在加载')
+      );
+    }
+
+    function DescriptionList(props) {
+      return h('dl', { className: 'epcp-dl' },
+        (props.items || []).map((item, index) => h('div', { key: item.label + index, className: 'epcp-dlItem' },
+          h('dt', { className: 'epcp-dlLabel' }, item.label),
+          h('dd', { className: 'epcp-dlValue' }, item.value === undefined || item.value === null || item.value === '' ? '—' : item.value)
+        ))
+      );
+    }
+
+    /** 模态对话框：焦点进入、Tab 循环、Esc 只关自己、关闭后回焦点。 */
+    function Modal(props) {
+      const dialogRef = useRef(null);
+      const titleIdRef = useRef('epcp-modal-title-' + Math.random().toString(36).slice(2, 8));
+      const closeRef = useLatestRef(props.onClose);
+      useEffect(() => {
+        const previous = document.activeElement;
+        const node = dialogRef.current;
+        const focusables = () => (node ? Array.from(node.querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')).filter((el) => !el.disabled && el.offsetParent !== null) : []);
+        const initial = props.initialFocusRef && props.initialFocusRef.current ? props.initialFocusRef.current : focusables()[0];
+        if (initial && typeof initial.focus === 'function') initial.focus();
+        else if (node) node.focus();
+        const onKey = (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            closeRef.current();
+            return;
+          }
+          if (event.key !== 'Tab') return;
+          const list = focusables();
+          if (!list.length) return;
+          const first = list[0];
+          const last = list[list.length - 1];
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault();
+            last.focus();
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first.focus();
+          }
+        };
+        document.addEventListener('keydown', onKey, true);
+        return () => {
+          document.removeEventListener('keydown', onKey, true);
+          try {
+            if (previous && typeof previous.focus === 'function' && document.contains(previous)) previous.focus();
+          } catch {
+            /* 触发元素可能已被卸载 */
+          }
+        };
+        // 只在挂载时绑定；onClose 通过 ref 读取最新值
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, []);
+      const sizeClass = props.size === 'wide' ? ' is-wide' : props.size === 'narrow' ? ' is-narrow' : '';
+      return h('div', {
+        className: 'epcp-overlay',
+        onMouseDown: (event) => {
+          if (event.target === event.currentTarget) props.onClose();
+        }
+      },
+        h('div', {
+          className: 'epcp-modal' + sizeClass,
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-labelledby': titleIdRef.current,
+          tabIndex: -1,
+          ref: dialogRef
+        },
+          h('div', { className: 'epcp-modalHead' },
+            h('div', { className: 'epcp-grow' },
+              h('h2', { className: 'epcp-modalTitle', id: titleIdRef.current }, props.title),
+              props.description ? h('p', { className: 'epcp-modalDesc' }, props.description) : null
+            ),
+            h(IconButton, { icon: 'close', label: '关闭对话框', onClick: props.onClose })
+          ),
+          h('div', { className: 'epcp-modalBody' }, props.children),
+          props.footer ? h('div', { className: 'epcp-modalFoot' }, props.footer) : null
+        )
+      );
+    }
+
+    function Toast(props) {
+      const toast = props.toast;
+      if (!toast) return null;
+      const tone = toast.tone === 'error' ? 'is-error' : toast.tone === 'success' ? 'is-success' : toast.tone === 'warning' ? 'is-warning' : '';
+      return h('div', { className: 'epcp-toast ' + tone, role: 'status', 'aria-live': 'polite' },
+        h(Icon, { name: toast.tone === 'error' ? 'error' : toast.tone === 'success' ? 'check' : 'info', size: 16 }),
+        h('span', { className: 'epcp-toastText' }, toast.text),
+        toast.action ? h(Button, { size: 'sm', variant: 'ghost', onClick: toast.action.onClick }, toast.action.label) : null,
+        h(IconButton, { icon: 'close', label: '关闭提示', size: 'sm', onClick: props.onDismiss })
+      );
+    }
+
+    /** 状态边界：加载骨架 / 错误重试 / 空态 三选一。 */
+    function StateBoundary(props) {
+      if (props.loading && !props.hasData) {
+        return h('div', { className: 'epcp-boundary', role: 'status' },
+          h(Skeleton, { rows: props.skeletonRows || 4, label: props.loadingLabel || '正在读取数据…' })
+        );
+      }
+      if (props.error) {
+        return h('div', { className: 'epcp-boundary' },
+          h(InlineAlert, {
+            tone: 'error',
+            title: props.errorTitle || '加载失败',
+            actions: props.onRetry ? h(Button, { size: 'sm', onClick: props.onRetry, icon: 'sync' }, '重试') : null
+          }, props.error),
+          props.children
+        );
+      }
+      return props.children || null;
+    }
+
+    function Placeholder(props) {
+      return h('div', { className: 'epcp-placeholder' },
+        h(Icon, { name: props.icon || 'chat', size: 28 }),
+        h('div', null, props.children)
+      );
+    }
+
+    // ======================================================================
+    // 工作模块：数据控制（待办 / 消息）
+    // ======================================================================
+    const RANGE_PRESETS = [
+      { key: 'today', label: '今天', days: 0 },
+      { key: '3d', label: '近 3 天', days: 2 },
+      { key: '7d', label: '近 7 天', days: 6 }
+    ];
+    const TODO_STATUS_OPTIONS = [
+      { value: 'open', label: '未完成' },
+      { value: 'new', label: '新待办' },
+      { value: 'in_progress', label: '办理中' },
+      { value: 'replied', label: '已回复' },
+      { value: 'dismissed', label: '已忽略' },
+      { value: 'all', label: '全部' }
+    ];
+    const PRIORITY_OPTIONS = [
+      { value: 'all', label: '全部优先级' },
+      { value: 'high', label: '高优先级' },
+      { value: 'normal', label: '普通' },
+      { value: 'low', label: '低优先级' }
+    ];
+    const DISMISS_REASONS = ['已处理', '不相关', '已在别处跟进', '误判', '暂不处理'];
+    const DISMISS_DAYS = [
+      { value: 1, label: '24 小时' },
+      { value: 7, label: '7 天' },
+      { value: 0, label: '永久（长期生效）' }
+    ];
+
+    /** 工作模块的数据与操作：筛选、待办、会话卡片、摘要、导出都集中在这里，切换视图不丢。 */
+    function useWorkData(options) {
+      const app = options.app;
+      const activeView = options.activeView;
+      const [todoFilter, setTodoFilter] = useState({ status: 'open', priority: 'all', project: 'all', keyword: '' });
+      const [todos, setTodos] = useState([]);
+      const [todosLoading, setTodosLoading] = useState(false);
+      const [todosError, setTodosError] = useState('');
+      const [todoOp, setTodoOp] = useState({ scanning: false, dismissing: '', restoring: '' });
+      const [selectedTodoId, setSelectedTodoId] = useState('');
+
+      const [msgFilter, setMsgFilter] = useState({
+        preset: '7d',
+        from: today(-6),
+        to: today(0),
+        keyword: '',
+        type: 'all',
+        project: 'all',
+        onlyMine: false,
+        unreadOnly: false
+      });
+      const [cards, setCards] = useState([]);
+      const [cardsLoading, setCardsLoading] = useState(false);
+      const [cardsError, setCardsError] = useState('');
+      const [cardsLoadedAt, setCardsLoadedAt] = useState(0);
+      const [msgOp, setMsgOp] = useState({ refreshing: false, summarizing: false, exporting: false });
+      const [summaries, setSummaries] = useState({});
+      const [selectedConversationId, setSelectedConversationId] = useState('');
+      const [refreshKey, setRefreshKey] = useState(0);
+
+      const bumpRefresh = useCallback(() => setRefreshKey((value) => value + 1), []);
+      const todosGuard = useRef(null);
+      const cardsGuard = useRef(null);
+      if (!todosGuard.current) todosGuard.current = createLatestGuard();
+      if (!cardsGuard.current) cardsGuard.current = createLatestGuard();
+      const todosRef = useRef(todos);
+      todosRef.current = todos;
+      const cardsRef = useRef(cards);
+      cardsRef.current = cards;
+
+      const notify = app.notify;
+
+      const rangeMs = useCallback(() => ({
+        from: new Date(msgFilter.from + 'T00:00:00').getTime(),
+        to: new Date(msgFilter.to + 'T23:59:59').getTime()
+      }), [msgFilter.from, msgFilter.to]);
+
+      const buildFilter = useCallback(() => {
+        const range = rangeMs();
+        return {
+          from: range.from,
+          to: range.to,
+          type: msgFilter.type === 'all' ? undefined : Number(msgFilter.type),
+          project: msgFilter.project === 'all' ? undefined : msgFilter.project,
+          keyword: msgFilter.keyword.trim() || undefined,
+          onlyMine: Boolean(msgFilter.onlyMine),
+          unreadOnly: Boolean(msgFilter.unreadOnly)
+        };
+      }, [rangeMs, msgFilter.type, msgFilter.project, msgFilter.keyword, msgFilter.onlyMine, msgFilter.unreadOnly]);
+
+      const loadTodos = useCallback(async (silent) => {
+        const accept = todosGuard.current();
+        if (!todosRef.current.length && !silent) setTodosLoading(true);
+        try {
+          const data = await call('listTodos', {
+            status: todoFilter.status,
+            priority: todoFilter.priority,
+            project: todoFilter.project
+          });
+          if (!accept()) return;
+          setTodos(Array.isArray(data) ? data : []);
+          setTodosError('');
+        } catch (error) {
+          if (accept()) setTodosError(errorText(error));
+        } finally {
+          if (accept()) setTodosLoading(false);
+        }
+      }, [todoFilter.status, todoFilter.priority, todoFilter.project, refreshKey]);
+
+      const loadCards = useCallback(async (silent) => {
+        const accept = cardsGuard.current();
+        if (!cardsRef.current.length && !silent) setCardsLoading(true);
+        setMsgOp((prev) => Object.assign({}, prev, { refreshing: true }));
+        try {
+          const data = await call('listConversations', buildFilter());
+          if (!accept()) return;
+          setCards(Array.isArray(data) ? data : []);
+          setCardsError('');
+          setCardsLoadedAt(Date.now());
+        } catch (error) {
+          if (accept()) setCardsError(errorText(error));
+        } finally {
+          if (accept()) {
+            setCardsLoading(false);
+            setMsgOp((prev) => Object.assign({}, prev, { refreshing: false }));
+          }
+        }
+      }, [buildFilter, refreshKey]);
+
+      useEffect(() => {
+        if (activeView !== 'todos') return;
+        loadTodos();
+      }, [loadTodos, activeView]);
+
+      useEffect(() => {
+        if (activeView !== 'messages') return;
+        const timer = setTimeout(() => loadCards(), msgFilter.keyword ? 400 : 0);
+        return () => clearTimeout(timer);
+      }, [loadCards, activeView, msgFilter.keyword]);
+
+      const scanTodos = useCallback(async () => {
+        setTodoOp((prev) => Object.assign({}, prev, { scanning: true }));
+        try {
+          const result = await call('scanTodos', { force: true });
+          if (result && result.skipped) {
+            notify({ tone: 'warning', text: '已有一轮扫描在进行，稍后自动刷新' });
+          } else {
+            const created = Number((result && result.created) || 0);
+            const candidates = Number((result && result.candidates) || 0);
+            notify({
+              tone: created ? 'success' : 'info',
+              text: created
+                ? '扫描完成：新增 ' + created + ' 条待办（候选 ' + candidates + ' 个会话）'
+                : '扫描完成：本次没有新的待办（候选 ' + candidates + ' 个会话）'
+            });
+          }
+          await loadTodos(true);
+          app.refreshStatus();
+        } catch (error) {
+          notify({ tone: 'error', text: '扫描失败：' + errorText(error) });
+        } finally {
+          setTodoOp((prev) => Object.assign({}, prev, { scanning: false }));
+        }
+      }, [notify, loadTodos, app]);
+
+      const restoreTodo = useCallback(async (todo) => {
+        setTodoOp((prev) => Object.assign({}, prev, { restoring: todo.id }));
+        try {
+          await call('restoreTodo', { todoId: todo.id });
+          notify({ tone: 'success', text: '已恢复待办：「' + excerpt(todo.title, 24) + '」' });
+          await loadTodos(true);
+          app.refreshStatus();
+        } catch (error) {
+          notify({ tone: 'error', text: '恢复失败：' + errorText(error) });
+        } finally {
+          setTodoOp((prev) => Object.assign({}, prev, { restoring: '' }));
+        }
+      }, [notify, loadTodos, app]);
+
+      /** 忽略整个会话：由忽略确认对话框调用，返回是否成功。 */
+      const dismissTodo = useCallback(async (todo, params) => {
+        setTodoOp((prev) => Object.assign({}, prev, { dismissing: todo.id }));
+        try {
+          await call('dismissTodo', {
+            todoId: todo.id,
+            scope: 'conversation',
+            days: Number(params.days),
+            reason: params.reason
+          });
+          notify({ tone: 'success', text: '已忽略整个会话，可在「忽略规则」里恢复提醒' });
+          await loadTodos(true);
+          app.refreshStatus();
+          return true;
+        } catch (error) {
+          notify({ tone: 'error', text: '忽略失败：' + errorText(error) });
+          return false;
+        } finally {
+          setTodoOp((prev) => Object.assign({}, prev, { dismissing: '' }));
+        }
+      }, [notify, loadTodos, app]);
+
+      const summarize = useCallback(async () => {
+        if (!cardsRef.current.length) return;
+        setMsgOp((prev) => Object.assign({}, prev, { summarizing: true }));
+        try {
+          const picked = cardsRef.current.slice(0, 20);
+          const list = await call('summarizeConversations', {
+            cards: picked.map((card) => ({ conversationId: card.conversationId, title: card.title, messageCount: card.messageCount })),
+            limit: 20
+          });
+          const next = {};
+          for (const item of list || []) next[item.conversationId] = item.summary;
+          setSummaries((prev) => Object.assign({}, prev, next));
+          notify({ tone: 'success', text: '已为 ' + Object.keys(next).length + ' 个会话更新摘要（只处理列表前 20 个）' });
+        } catch (error) {
+          notify({ tone: 'error', text: '生成摘要失败：' + errorText(error) });
+        } finally {
+          setMsgOp((prev) => Object.assign({}, prev, { summarizing: false }));
+        }
+      }, [notify]);
+
+      const exportMessages = useCallback(async (format) => {
+        setMsgOp((prev) => Object.assign({}, prev, { exporting: true }));
+        try {
+          const result = await call('exportMessages', Object.assign(buildFilter(), { format }));
+          if (!result) return false;
+          if (result.kind === 'file') {
+            notify({ tone: 'success', text: '已导出到 ' + result.path });
+          } else if (result.kind === 'markdown') {
+            downloadText('聊天整理_' + msgFilter.from + '_' + msgFilter.to + '.md', result.data, 'text/markdown');
+            notify({ tone: 'success', text: '已下载 Markdown 文件' });
+          } else {
+            downloadText('聊天整理_' + msgFilter.from + '_' + msgFilter.to + '.json', JSON.stringify(result.data, null, 2), 'application/json');
+            notify({ tone: 'success', text: '已下载 JSON 文件' });
+          }
+          return true;
+        } catch (error) {
+          notify({ tone: 'error', text: '导出失败：' + errorText(error) });
+          return false;
+        } finally {
+          setMsgOp((prev) => Object.assign({}, prev, { exporting: false }));
+        }
+      }, [buildFilter, notify, msgFilter.from, msgFilter.to]);
+
+      const applyPreset = useCallback((key) => {
+        const item = RANGE_PRESETS.find((entry) => entry.key === key);
+        setMsgFilter((prev) => Object.assign({}, prev, {
+          preset: key,
+          from: item ? today(-item.days) : prev.from,
+          to: item ? today(0) : prev.to
+        }));
+      }, []);
+
+      const filteredTodos = useMemo(() => {
+        const keyword = todoFilter.keyword.trim().toLowerCase();
+        if (!keyword) return todos;
+        return todos.filter((todo) => {
+          const haystack = [todo.title, todo.summary, todo.conversationTitle, todo.ask].join(' ').toLowerCase();
+          return haystack.indexOf(keyword) >= 0;
+        });
+      }, [todos, todoFilter.keyword]);
+
+      const selectedTodo = useMemo(() => {
+        if (!filteredTodos.length) return null;
+        return filteredTodos.find((todo) => todo.id === selectedTodoId) || filteredTodos[0];
+      }, [filteredTodos, selectedTodoId]);
+
+      const selectedConversation = useMemo(() => {
+        if (!cards.length) return null;
+        return cards.find((card) => card.conversationId === selectedConversationId) || cards[0];
+      }, [cards, selectedConversationId]);
+
+      return {
+        todoFilter: todoFilter, setTodoFilter: setTodoFilter,
+        todos: filteredTodos, todosAll: todos, todosLoading: todosLoading, todosError: todosError, todoOp: todoOp,
+        selectedTodo: selectedTodo, selectedTodoId: selectedTodoId, setSelectedTodoId: setSelectedTodoId,
+        loadTodos: loadTodos, scanTodos: scanTodos, dismissTodo: dismissTodo, restoreTodo: restoreTodo,
+        msgFilter: msgFilter, setMsgFilter: setMsgFilter, applyPreset: applyPreset, rangeMs: rangeMs, buildFilter: buildFilter,
+        cards: cards, cardsLoading: cardsLoading, cardsError: cardsError, cardsLoadedAt: cardsLoadedAt,
+        msgOp: msgOp, summaries: summaries,
+        selectedConversation: selectedConversation, setSelectedConversationId: setSelectedConversationId,
+        loadCards: loadCards, summarize: summarize, exportMessages: exportMessages,
+        refreshKey: refreshKey, bumpRefresh: bumpRefresh
+      };
+    }
+
+    // ======================================================================
+    // 工作模块：待办队列与详情
+    // ======================================================================
+    function TodoQueue(props) {
+      const app = props.app;
+      const data = props.data;
+      const filter = data.todoFilter;
+      const setFilter = data.setTodoFilter;
+      const bodyRef = useRef(null);
+      useKeepScroll(bodyRef, props.visible !== false);
+      const items = data.todos;
+      const inactive = Boolean(data.todosLoading) && !items.length;
+      const filtering = Boolean(filter.keyword.trim() || filter.status !== 'open' || filter.priority !== 'all' || filter.project !== 'all');
+
+      return h('div', { className: 'epcp-pane epcp-queue' },
+        h('div', { className: 'epcp-paneHead' },
+          h('div', { className: 'epcp-paneTitle' }, '待办队列',
+            h('span', { className: 'epcp-paneSub' }, String(items.length) + ' 项')
+          ),
+          h('div', { className: 'epcp-paneActions' },
+            h(IconButton, { icon: 'filter', label: '忽略规则（恢复提醒）', onClick: () => app.openDialog({ type: 'suppressions' }) }),
+            h(Button, {
+              size: 'sm',
+              icon: 'sync',
+              loading: data.todoOp.scanning,
+              busyText: '扫描中',
+              onClick: data.scanTodos,
+              title: '扫描最近 14 天的会话，生成需要处理的待办'
+            }, '扫描')
+          )
+        ),
+        h('div', { className: 'epcp-filters' },
+          h('div', { className: 'epcp-row' },
+            h('input', {
+              className: 'epcp-input epcp-grow',
+              type: 'search',
+              placeholder: '搜索标题或会话',
+              'aria-label': '搜索待办标题或会话',
+              value: filter.keyword,
+              onChange: (event) => setFilter(Object.assign({}, filter, { keyword: event.target.value }))
+            })
+          ),
+          h('div', { className: 'epcp-row' },
+            h('label', { className: 'epcp-srOnly', htmlFor: 'epcp-todo-status' }, '待办状态'),
+            h('select', {
+              id: 'epcp-todo-status',
+              className: 'epcp-select',
+              value: filter.status,
+              onChange: (event) => setFilter(Object.assign({}, filter, { status: event.target.value }))
+            }, TODO_STATUS_OPTIONS.map((option) => h('option', { key: option.value, value: option.value }, option.label))),
+            h('label', { className: 'epcp-srOnly', htmlFor: 'epcp-todo-priority' }, '优先级'),
+            h('select', {
+              id: 'epcp-todo-priority',
+              className: 'epcp-select',
+              value: filter.priority,
+              onChange: (event) => setFilter(Object.assign({}, filter, { priority: event.target.value }))
+            }, PRIORITY_OPTIONS.map((option) => h('option', { key: option.value, value: option.value }, option.label))),
+            (app.projects || []).length
+              ? h('select', {
+                className: 'epcp-select',
+                'aria-label': '项目筛选',
+                value: filter.project,
+                onChange: (event) => setFilter(Object.assign({}, filter, { project: event.target.value }))
+              },
+                h('option', { value: 'all' }, '全部项目'),
+                app.projects.map((project) => h('option', { key: project.id, value: project.id }, project.name))
+              )
+              : null
+          )
+        ),
+        h('div', { className: 'epcp-paneBody', ref: bodyRef },
+          data.todosError ? h(InlineAlert, {
+            tone: 'error',
+            title: '待办加载失败',
+            actions: h(Button, { size: 'sm', icon: 'sync', onClick: () => data.loadTodos() }, '重试')
+          }, data.todosError) : null,
+          inactive ? h(Skeleton, { rows: 5, label: '正在读取本地待办…' }) : null,
+          !inactive && !data.todosError && !items.length
+            ? h(EmptyState, {
+              icon: 'todo',
+              title: filtering ? '没有符合当前筛选的结果' : '还没有待办',
+              description: filtering
+                ? '当前筛选条件下没有待办，可以清除筛选或切换状态。'
+                : '扫描最近的消息后，需要你处理的内容会出现在这里。',
+              action: filtering
+                ? h(Button, {
+                  size: 'sm',
+                  onClick: () => setFilter({ status: 'open', priority: 'all', project: 'all', keyword: '' })
+                }, '清除筛选')
+                : h(Button, { size: 'sm', variant: 'primary', icon: 'sync', loading: data.todoOp.scanning, onClick: data.scanTodos }, '立即扫描')
+            })
+            : null,
+          h('div', { className: 'epcp-list', role: 'list' },
+            items.map((todo) => {
+              const priority = priorityMeta(todo.priority);
+              const status = todoStatusMeta(todo.status);
+              const selected = data.selectedTodo && data.selectedTodo.id === todo.id;
+              return h('div', { key: todo.id, role: 'listitem' },
+                h('button', {
+                  type: 'button',
+                  className: 'epcp-item',
+                  'aria-current': selected ? 'true' : undefined,
+                  onClick: () => data.setSelectedTodoId(todo.id),
+                  onDoubleClick: () => app.startCaseFromTodo(todo)
+                },
+                  h('div', { className: 'epcp-itemHead' },
+                    priority.tone === 'danger' ? h(Badge, { tone: 'danger', icon: 'flag' }, priority.short) : null,
+                    h('span', { className: 'epcp-itemTitle' }, todo.title || '（无标题）'),
+                    h('span', { className: 'epcp-itemTime' }, relTime(todo.createdAt))
+                  ),
+                  todo.summary ? h('span', { className: 'epcp-itemPreview' }, todo.summary) : null,
+                  h('span', { className: 'epcp-itemTags' },
+                    todo.project ? h(Badge, { tone: 'brand' }, projectName(app.projects, todo.project)) : null,
+                    h(Badge, null, CATEGORY_LABEL[todo.category] || '其他'),
+                    h(Badge, { tone: status.tone }, status.label),
+                    h('span', { className: 'epcp-meta' }, excerpt(todo.conversationTitle || '未知会话', 18))
+                  )
+                )
+              );
+            })
+          )
+        )
+      );
+    }
+
+    function TodoDetail(props) {
+      const app = props.app;
+      const data = props.data;
+      const todo = data.selectedTodo;
+      const caseItem = props.caseItem;
+      const bodyRef = useRef(null);
+      useKeepScroll(bodyRef, props.visible !== false);
+
+      if (!todo) {
+        return h('div', { className: 'epcp-pane epcp-detail' },
+          h(Placeholder, { icon: 'todo' }, '待办详情会显示在这里：选中左侧任意一条待办查看来源与建议动作。')
+        );
+      }
+      const status = todoStatusMeta(todo.status);
+      const cased = (app.cases || []).find((entry) => entry.todoId === todo.id) || caseItem || null;
+      const busy = data.todoOp.dismissing === todo.id || data.todoOp.restoring === todo.id;
+      const isDismissed = todo.status === 'dismissed';
+      const isReplied = todo.status === 'replied';
+
+      return h('div', { className: 'epcp-pane epcp-detail' },
+        h('div', { className: 'epcp-detailHead' },
+          h('div', { className: 'epcp-actions' },
+            h(Badge, { tone: priorityMeta(todo.priority).tone === 'danger' ? 'danger' : 'neutral', icon: 'flag' }, priorityMeta(todo.priority).label),
+            h(Badge, { tone: status.tone }, status.label),
+            todo.project ? h(Badge, { tone: 'brand' }, projectName(app.projects, todo.project)) : null,
+            h(Badge, null, CATEGORY_LABEL[todo.category] || '其他')
+          ),
+          h('h2', { className: 'epcp-detailTitle' }, todo.title || '（无标题）'),
+          h('div', { className: 'epcp-detailMeta' },
+            h('span', null, '来源会话：' + (todo.conversationTitle || todo.conversationId)),
+            h('span', null, '生成于 ' + fmtTime(todo.createdAt)),
+            h('span', null, '模型置信度 ' + Math.round(Number(todo.confidence || 0) * 100) + '%')
+          )
+        ),
+        h('div', { className: 'epcp-detailBody', ref: bodyRef },
+          h('section', { className: 'epcp-section' },
+            h('h3', { className: 'epcp-sectionTitle' }, '事实摘要'),
+            h('div', { className: 'epcp-quote' }, todo.summary || '（没有摘要）')
+          ),
+          todo.ask
+            ? h('section', { className: 'epcp-section' },
+              h('h3', { className: 'epcp-sectionTitle' }, '建议追问', h('span', { className: 'epcp-sectionSub' }, '信息不足时优先向对方确认')),
+              h('div', { className: 'epcp-quote' }, todo.ask)
+            )
+            : null,
+          isDismissed
+            ? h(InlineAlert, {
+              tone: 'info',
+              title: '这条待办已被忽略',
+              actions: h('div', { className: 'epcp-actions' },
+                h(Button, {
+                  size: 'sm',
+                  icon: 'restore',
+                  loading: data.todoOp.restoring === todo.id,
+                  busyText: '恢复中',
+                  onClick: () => data.restoreTodo(todo)
+                }, '恢复提醒'),
+                h(Button, { size: 'sm', variant: 'ghost', onClick: () => app.openDialog({ type: 'suppressions' }) }, '忽略规则')
+              )
+            }, '忽略期间该会话的新消息不会再生成待办；恢复后重新进入队列。')
+            : null,
+          cased
+            ? h(InlineAlert, {
+              tone: 'success',
+              title: '已有办理记录',
+              actions: h(Button, { size: 'sm', onClick: () => app.openCase(cased.id) }, '打开办理工作区')
+            }, '最近一次分析：' + excerpt((cased.context && cased.context.lastMessage) || '（无摘要）', 90))
+            : null,
+          h('div', { className: 'epcp-actions' },
+            h(Button, {
+              icon: 'eye',
+              onClick: () => app.showConversation(todo.conversationId)
+            }, '查看来源消息'),
+            isDismissed
+              ? h(Button, {
+                variant: 'primary',
+                icon: 'restore',
+                loading: busy,
+                busyText: '恢复中',
+                onClick: () => data.restoreTodo(todo)
+              }, '恢复提醒')
+              : h(Button, {
+                variant: 'primary',
+                icon: 'send',
+                disabled: busy,
+                onClick: () => app.startCaseFromTodo(todo)
+              }, isReplied ? '继续办理' : '开始办理'),
+            isDismissed
+              ? null
+              : h(Button, {
+                variant: 'danger',
+                icon: 'bell',
+                disabled: busy,
+                onClick: () => app.openDialog({ type: 'dismiss', todo: todo })
+              }, '忽略…')
+          ),
+          isReplied
+            ? h('p', { className: 'epcp-meta' }, '已回复的待办只在「全部」「已回复」筛选下显示；需要补充答复可直接再次办理。')
+            : null
+        )
+      );
+    }
+
+    // ======================================================================
+    // 工作模块：会话列表与时间线
+    // ======================================================================
+    function ConversationList(props) {
+      const app = props.app;
+      const data = props.data;
+      const filter = data.msgFilter;
+      const setFilter = data.setMsgFilter;
+      const cards = data.cards;
+      const inactive = Boolean(data.cardsLoading) && !cards.length;
+      const bodyRef = useRef(null);
+      useKeepScroll(bodyRef, props.visible !== false);
+
+      return h('div', { className: 'epcp-pane epcp-queue' },
+        h('div', { className: 'epcp-paneHead' },
+          h('div', { className: 'epcp-paneTitle' }, '会话',
+            h('span', { className: 'epcp-paneSub' }, cards.length ? '已加载 ' + cards.length + ' 个' : '')
+          ),
+          h('div', { className: 'epcp-paneActions' },
+            h(IconButton, { icon: 'download', label: '导出当前筛选结果', onClick: () => app.openDialog({ type: 'export' }) }),
+            h(IconButton, { icon: 'sparkles', label: '为前 20 个会话生成摘要', onClick: data.summarize, disabled: data.msgOp.summarizing }),
+            h(Button, {
+              size: 'sm',
+              icon: 'sync',
+              loading: data.msgOp.refreshing,
+              busyText: '刷新中',
+              onClick: () => data.loadCards()
+            }, '刷新')
+          )
+        ),
+        h('div', { className: 'epcp-filters' },
+          h('div', { className: 'epcp-row' },
+            RANGE_PRESETS.map((preset) => h(Button, {
+              key: preset.key,
+              size: 'sm',
+              variant: filter.preset === preset.key ? 'primary' : undefined,
+              onClick: () => data.applyPreset(preset.key)
+            }, preset.label)),
+            h('span', { className: 'epcp-meta' }, '或')
+          ),
+          h('div', { className: 'epcp-row' },
+            h('label', { className: 'epcp-srOnly', htmlFor: 'epcp-msg-from' }, '起始日期'),
+            h('input', {
+              id: 'epcp-msg-from',
+              className: 'epcp-input',
+              type: 'date',
+              style: { width: '128px' },
+              value: filter.from,
+              onChange: (event) => setFilter(Object.assign({}, filter, { preset: 'custom', from: event.target.value }))
+            }),
+            h('span', { className: 'epcp-meta' }, '至'),
+            h('label', { className: 'epcp-srOnly', htmlFor: 'epcp-msg-to' }, '结束日期'),
+            h('input', {
+              id: 'epcp-msg-to',
+              className: 'epcp-input',
+              type: 'date',
+              style: { width: '128px' },
+              value: filter.to,
+              onChange: (event) => setFilter(Object.assign({}, filter, { preset: 'custom', to: event.target.value }))
+            })
+          ),
+          h('div', { className: 'epcp-row' },
+            h('input', {
+              className: 'epcp-input epcp-grow',
+              type: 'search',
+              placeholder: '搜索关键词',
+              'aria-label': '搜索消息关键词',
+              value: filter.keyword,
+              onChange: (event) => setFilter(Object.assign({}, filter, { keyword: event.target.value }))
+            })
+          ),
+          h('div', { className: 'epcp-row' },
+            h('select', {
+              className: 'epcp-select',
+              'aria-label': '会话类型',
+              value: filter.type,
+              onChange: (event) => setFilter(Object.assign({}, filter, { type: event.target.value }))
+            },
+              h('option', { value: 'all' }, '全部会话'),
+              h('option', { value: '1' }, '私聊'),
+              h('option', { value: '3' }, '群聊')
+            ),
+            (app.projects || []).length
+              ? h('select', {
+                className: 'epcp-select',
+                'aria-label': '项目筛选',
+                value: filter.project,
+                onChange: (event) => setFilter(Object.assign({}, filter, { project: event.target.value }))
+              },
+                h('option', { value: 'all' }, '全部项目'),
+                app.projects.map((project) => h('option', { key: project.id, value: project.id }, project.name))
+              )
+              : null,
+            h('label', { className: 'epcp-check' },
+              h('input', {
+                type: 'checkbox',
+                checked: filter.onlyMine,
+                onChange: (event) => setFilter(Object.assign({}, filter, { onlyMine: event.target.checked }))
+              }),
+              '仅我参与'
+            ),
+            h('label', { className: 'epcp-check' },
+              h('input', {
+                type: 'checkbox',
+                checked: filter.unreadOnly,
+                onChange: (event) => setFilter(Object.assign({}, filter, { unreadOnly: event.target.checked }))
+              }),
+              '仅未读'
+            )
+          )
+        ),
+        h('div', { className: 'epcp-paneBody', ref: bodyRef },
+          data.cardsError ? h(InlineAlert, {
+            tone: 'error',
+            title: '会话加载失败',
+            actions: h(Button, { size: 'sm', icon: 'sync', onClick: () => data.loadCards() }, '重试')
+          }, data.cardsError) : null,
+          inactive ? h(Skeleton, { rows: 5, label: '正在读取本地消息…' }) : null,
+          !inactive && !data.cardsError && !cards.length
+            ? h(EmptyState, {
+              icon: 'chat',
+              title: '该区间内没有消息',
+              description: '换一个日期区间，或先在顶栏点「同步」从本机客户端拉取新消息。',
+              action: h(Button, { size: 'sm', onClick: () => data.loadCards() }, '重新加载')
+            })
+            : null,
+          h('div', { className: 'epcp-list', role: 'list' },
+            cards.map((card) => {
+              const selected = data.selectedConversation && data.selectedConversation.conversationId === card.conversationId;
+              const summary = data.summaries[card.conversationId];
+              return h('div', { key: card.conversationId, role: 'listitem' },
+                h('button', {
+                  type: 'button',
+                  className: 'epcp-item',
+                  'aria-current': selected ? 'true' : undefined,
+                  onClick: () => data.setSelectedConversationId(card.conversationId),
+                  onDoubleClick: () => app.startCaseFromConversation(card)
+                },
+                  h('div', { className: 'epcp-itemHead' },
+                    h('span', { className: 'epcp-itemTitle' }, card.title || card.targetId),
+                    card.unread ? h(Badge, { tone: 'danger' }, card.unread + '+') : null,
+                    h('span', { className: 'epcp-itemTime' }, relTime(card.lastTime))
+                  ),
+                  summary
+                    ? h('span', { className: 'epcp-itemPreview', style: { color: 'var(--epcp-brand)' } }, summary)
+                    : h('span', { className: 'epcp-itemPreview' }, card.preview || '（没有消息预览）'),
+                  h('span', { className: 'epcp-itemTags' },
+                    h(Badge, null, Number(card.conversationType) === 3 ? '群聊' : '私聊'),
+                    card.projectId ? h(Badge, { tone: 'brand' }, projectName(app.projects, card.projectId)) : null,
+                    h('span', { className: 'epcp-meta' }, card.messageCount + ' 条')
+                  )
+                )
+              );
+            })
+          ),
+          cards.length
+            ? h('p', { className: 'epcp-meta', style: { padding: '8px 4px' } }, '列表最多显示 300 个会话；摘要只处理前 20 个。')
+            : null
+        )
+      );
+    }
+
+    function looksLikeStack(text) {
+      const value = String(text || '');
+      return /(Exception|Error:|Caused by:)|(^\s+at\s+[\w.$]+\()/m.test(value) || value.split('\n').length > 12;
+    }
+
+    function MessageItem(props) {
+      const message = props.message;
+      const mine = Number(message.direction) === 1;
+      const [expanded, setExpanded] = useState(false);
+      const code = looksLikeStack(message.text);
+      const lines = String(message.text || '').split('\n');
+      const long = lines.length > 12 || String(message.text || '').length > 600;
+      return h('div', { className: 'epcp-msg' + (mine ? ' isMine' : '') },
+        h('div', { className: 'epcp-msgAvatar', 'aria-hidden': 'true' }, (message.from || '?').slice(0, 1)),
+        h('div', { className: 'epcp-msgMain' },
+          h('div', { className: 'epcp-msgMeta' },
+            h('span', { className: 'epcp-msgWho' }, message.from || (mine ? '我' : '对方')),
+            mine ? h(Badge, { tone: 'brand' }, '我') : null,
+            h('span', null, message.readable || fmtTime(message.sentTime))
+          ),
+          h('div', {
+            className: 'epcp-msgText' + (code ? ' is-code' : ''),
+            style: !expanded && long ? { maxHeight: '200px', overflow: 'hidden' } : undefined
+          }, message.text || '（空消息）'),
+          long
+            ? h('button', {
+              type: 'button',
+              className: 'epcp-msgMore',
+              'aria-expanded': expanded ? 'true' : 'false',
+              onClick: () => setExpanded(!expanded)
+            }, expanded ? '收起消息' : '展开完整消息（共 ' + lines.length + ' 行）')
+            : null
+        )
+      );
+    }
+
+    function MessageTimeline(props) {
+      const app = props.app;
+      const data = props.data;
+      const conversation = data.selectedConversation;
+      const [state, setState] = useState({ conversationId: '', items: [], loading: false, error: '' });
+      const guardRef = useRef(null);
+      if (!guardRef.current) guardRef.current = createLatestGuard();
+      const bodyRef = useRef(null);
+
+      const conversationId = conversation ? conversation.conversationId : '';
+
+      useEffect(() => {
+        if (!conversationId) return undefined;
+        const accept = guardRef.current();
+        setState((prev) => (prev.conversationId === conversationId
+          ? Object.assign({}, prev, { loading: true, error: '' })
+          : { conversationId: conversationId, items: [], loading: true, error: '' }));
+        const timer = setTimeout(async () => {
+          try {
+            const range = data.rangeMs();
+            const list = await call('listMessages', {
+              conversationId: conversationId,
+              from: range.from,
+              to: range.to,
+              limit: 500
+            });
+            if (!accept()) return;
+            setState({ conversationId: conversationId, items: Array.isArray(list) ? list : [], loading: false, error: '' });
+          } catch (error) {
+            if (!accept()) return;
+            setState({ conversationId: conversationId, items: [], loading: false, error: errorText(error) });
+          }
+        }, 0);
+        return () => {
+          clearTimeout(timer);
+        };
+        // 只跟随「会话 + 日期区间」变化
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [conversationId, data.msgFilter.from, data.msgFilter.to]);
+
+      useEffect(() => {
+        const node = bodyRef.current;
+        if (node && state.items.length) node.scrollTop = node.scrollHeight;
+      }, [state.conversationId, state.items.length]);
+
+      if (!conversation) {
+        return h('div', { className: 'epcp-pane epcp-detail' },
+          h(Placeholder, { icon: 'chat' }, '选中左侧会话查看时间线；也可以直接在列表里双击会话开始办理。')
+        );
+      }
+
+      let lastDay = '';
+      const rows = [];
+      for (const message of state.items) {
+        const day = fmtDay(message.sentTime);
+        if (day !== lastDay) {
+          lastDay = day;
+          rows.push(h('div', { key: 'day-' + day, className: 'epcp-dayDivider' }, dayText(day)));
+        }
+        rows.push(h(MessageItem, { key: message.uid || message.messageId || String(rows.length), message: message }));
+      }
+
+      return h('div', { className: 'epcp-pane epcp-detail' },
+        h('div', { className: 'epcp-paneHead' },
+          h('div', { className: 'epcp-paneTitle' },
+            h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, conversation.title || conversation.targetId),
+            h(Badge, null, Number(conversation.conversationType) === 3 ? '群聊' : '私聊'),
+            conversation.projectId ? h(Badge, { tone: 'brand' }, projectName(app.projects, conversation.projectId)) : null
+          ),
+          h('div', { className: 'epcp-paneActions' },
+            h('span', { className: 'epcp-paneSub' }, state.items.length ? '已加载 ' + state.items.length + ' 条（上限 500）' : '')
+          )
+        ),
+        h('div', { className: 'epcp-paneBody is-flush', ref: bodyRef },
+          state.loading ? h('div', { style: { padding: '16px' } }, h(Skeleton, { rows: 4, label: '正在读取消息…' })) : null,
+          state.error ? h('div', { style: { padding: '16px' } }, h(InlineAlert, { tone: 'error', title: '消息加载失败' }, state.error)) : null,
+          !state.loading && !state.error && !state.items.length
+            ? h(EmptyState, {
+              icon: 'chat',
+              title: '这个会话在当前区间内没有消息',
+              description: '调整日期区间后再看，或直接在下方开始办理。'
+            })
+            : null,
+          state.items.length ? h('div', { className: 'epcp-timeline' }, rows) : null
+        ),
+        h('div', { className: 'epcp-paneFoot' },
+          h('div', { className: 'epcp-actions' },
+            h(Button, {
+              variant: 'primary',
+              icon: 'send',
+              onClick: () => app.startCaseFromConversation(conversation)
+            }, '开始办理'),
+            h(Button, { icon: 'sparkles', loading: data.msgOp.summarizing, busyText: '生成中', onClick: data.summarize }, '摘要（前 20）'),
+            h(Button, { icon: 'download', onClick: () => app.openDialog({ type: 'export' }) }, '导出…')
+          )
+        )
+      );
+    }
+
+    function WorkTodos(props) {
+      return h('div', { className: 'epcp-split' },
+        h(TodoQueue, { app: props.app, data: props.data, visible: props.visible }),
+        h(TodoDetail, { app: props.app, data: props.data, caseItem: props.caseItem, visible: props.visible })
+      );
+    }
+
+    function WorkMessages(props) {
+      return h('div', { className: 'epcp-split' },
+        h(ConversationList, { app: props.app, data: props.data, visible: props.visible }),
+        h(MessageTimeline, { app: props.app, data: props.data })
+      );
+    }
+
+    // ======================================================================
+    // 办理工作区：数据与操作
+    // ======================================================================
+    function useCaseData(options) {
+      const app = options.app;
+      const caseId = options.caseId;
+      const [load, setLoad] = useState({ id: '', item: null, loading: false, error: '' });
+      const [draftStates, setDraftStates] = useState({});
+      const [activeDraftId, setActiveDraftId] = useState('');
+      const [sendResults, setSendResults] = useState({});
+      const [op, setOp] = useState({ analyzing: false, saving: false, sending: false, followingUp: false });
+      const guardRef = useRef(null);
+      if (!guardRef.current) guardRef.current = createLatestGuard();
+      const loadRef = useRef(load);
+      loadRef.current = load;
+      const draftsRef = useRef(draftStates);
+      draftsRef.current = draftStates;
+
+      useEffect(() => {
+        if (!caseId) {
+          setLoad({ id: '', item: null, loading: false, error: '' });
+          return undefined;
+        }
+        const accept = guardRef.current();
+        setLoad((prev) => (prev.id === caseId
+          ? Object.assign({}, prev, { loading: true, error: '' })
+          : { id: caseId, item: null, loading: true, error: '' }));
+        call('getCase', { caseId })
+          .then((item) => {
+            if (!accept()) return;
+            setLoad({ id: caseId, item: item || null, loading: false, error: item ? '' : 'Case 不存在或已被删除' });
+          })
+          .catch((error) => {
+            if (accept()) setLoad((prev) => Object.assign({}, prev, { loading: false, error: errorText(error) }));
+          });
+        return undefined;
+      }, [caseId, app.dataRefreshKey]);
+
+      // 新草稿进入本地编辑态；已有未保存修改不被服务器文本覆盖
+      useEffect(() => {
+        const item = load.item;
+        if (!item || !Array.isArray(item.drafts)) return;
+        setDraftStates((prev) => {
+          let changed = false;
+          const next = Object.assign({}, prev);
+          for (const draft of item.drafts) {
+            const current = next[draft.id];
+            const serverText = draft.content || '';
+            if (!current) {
+              changed = true;
+              next[draft.id] = {
+                text: serverText,
+                base: serverText,
+                dirty: false,
+                saving: false,
+                savedAt: Number(draft.createdAt) || 0,
+                error: '',
+                stale: false
+              };
+            } else if (!current.dirty && current.base !== serverText) {
+              changed = true;
+              next[draft.id] = Object.assign({}, current, { text: serverText, base: serverText, stale: false });
+            } else if (current.dirty && current.base !== serverText) {
+              changed = true;
+              next[draft.id] = Object.assign({}, current, { stale: true });
+            }
+          }
+          return changed ? next : prev;
+        });
+      }, [load.item]);
+
+      useEffect(() => {
+        const drafts = (load.item && load.item.drafts) || [];
+        if (!drafts.length) {
+          if (activeDraftId) setActiveDraftId('');
+          return;
+        }
+        if (!drafts.some((draft) => draft.id === activeDraftId)) setActiveDraftId(drafts[0].id);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [load.item]);
+
+      const currentDrafts = (load.item && load.item.drafts) || [];
+      const activeDraft = currentDrafts.find((draft) => draft.id === activeDraftId) || currentDrafts[0] || null;
+      const activeState = activeDraft ? draftsRef.current[activeDraft.id] || null : null;
+      const receipt = activeDraft ? sendResults[activeDraft.id] || null : null;
+      const sentByStatus = Boolean(activeDraft && activeDraft.status === 'sent' && !receipt);
+
+      const setDraftText = useCallback((draftId, text) => {
+        setDraftStates((prev) => {
+          const current = prev[draftId];
+          if (!current) return prev;
+          return Object.assign({}, prev, {
+            [draftId]: Object.assign({}, current, { text: text, dirty: text !== current.base, error: '' })
+          });
+        });
+      }, []);
+
+      const patchDraft = useCallback((draftId, patch) => {
+        setDraftStates((prev) => {
+          const current = prev[draftId];
+          if (!current) return prev;
+          return Object.assign({}, prev, { [draftId]: Object.assign({}, current, patch) });
+        });
+      }, []);
+
+      const saveDraft = useCallback(async (draftId) => {
+        const state = draftsRef.current[draftId];
+        if (!state) return false;
+        if (!state.dirty) return true;
+        patchDraft(draftId, { saving: true, error: '' });
+        setOp((prev) => Object.assign({}, prev, { saving: true }));
+        try {
+          const updated = await call('updateDraft', { draftId: draftId, content: state.text });
+          const content = updated && typeof updated.content === 'string' ? updated.content : state.text;
+          patchDraft(draftId, { text: content, base: content, dirty: false, saving: false, savedAt: Date.now(), error: '', stale: false });
+          app.notify({ tone: 'success', text: '草稿已保存 · ' + fmtClock(Date.now()) });
+          return true;
+        } catch (error) {
+          patchDraft(draftId, { saving: false, error: errorText(error) });
+          app.notify({ tone: 'error', text: '草稿保存失败，修改仍保留在当前页面' });
+          return false;
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { saving: false }));
+        }
+      }, [app, patchDraft]);
+
+      const analyze = useCallback(async () => {
+        if (!caseId) return null;
+        setOp((prev) => Object.assign({}, prev, { analyzing: true }));
+        try {
+          const result = await call('analyzeCase', { caseId: caseId });
+          const item = (result && result.case) || null;
+          if (item) setLoad({ id: caseId, item: item, loading: false, error: '' });
+          const draft = result && result.draft;
+          if (draft && draft.id) setActiveDraftId(draft.id);
+          if (draft && draft.aiMeta && draft.aiMeta.degraded) {
+            app.notify({ tone: 'warning', text: '模型生成失败，已用规则兜底生成草稿，请核对依据' });
+          } else {
+            app.notify({ tone: 'success', text: '分析完成：命中 ' + ((item && item.context && item.context.evidence) || []).length + ' 处代码证据' });
+          }
+          app.refreshCases();
+          return item;
+        } catch (error) {
+          setLoad((prev) => Object.assign({}, prev, { error: errorText(error) }));
+          app.notify({ tone: 'error', text: '分析失败：' + errorText(error) });
+          return null;
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { analyzing: false }));
+        }
+      }, [caseId, app]);
+
+      const reload = useCallback(async () => {
+        if (!caseId) return null;
+        try {
+          const item = await call('getCase', { caseId: caseId });
+          setLoad({ id: caseId, item: item || null, loading: false, error: item ? '' : 'Case 不存在或已被删除' });
+          return item;
+        } catch (error) {
+          setLoad((prev) => Object.assign({}, prev, { error: errorText(error) }));
+          return null;
+        }
+      }, [caseId]);
+
+      /** 发送预览所需的数据快照：正文、目标、降级标记。 */
+      const prepareSend = useCallback(() => {
+        const item = loadRef.current.item;
+        if (!item) return null;
+        const draft = (item.drafts || []).find((entry) => entry.id === activeDraftId) || (item.drafts || [])[0];
+        if (!draft) return null;
+        if (draft.status === 'sent' || sendResults[draft.id]) return null;
+        const state = draftsRef.current[draft.id] || null;
+        return {
+          caseId: item.id,
+          draftId: draft.id,
+          text: state ? state.text : draft.content || '',
+          dirty: Boolean(state && state.dirty),
+          conversationTitle: (item.context && item.context.conversationTitle) || '未知会话',
+          conversationId: (item.context && item.context.conversationId) || '',
+          source: (item.context && item.context.source) || '',
+          degraded: Boolean(draft.aiMeta && draft.aiMeta.degraded)
+        };
+      }, [activeDraftId, sendResults]);
+
+      /** 真实发送：先保存同一正文，再等 Host 返回；成功后写本地回执，刷新失败也不覆盖。 */
+      const send = useCallback(async (draftId, text) => {
+        setOp((prev) => Object.assign({}, prev, { sending: true }));
+        try {
+          await call('updateDraft', { draftId: draftId, content: text });
+          patchDraft(draftId, { base: text, dirty: false, savedAt: Date.now(), error: '' });
+          const result = await call('sendDraft', { draftId: draftId, confirm: true });
+          if (result && result.ok) {
+            const nextReceipt = {
+              draftId: draftId,
+              messageUId: result.messageUId || '',
+              messageId: result.messageId || 0,
+              sentTime: result.sentTime || Date.now(),
+              duplicate: Boolean(result.duplicate)
+            };
+            setSendResults((prev) => Object.assign({}, prev, { [draftId]: nextReceipt }));
+            app.notify({
+              tone: 'success',
+              text: '已发送' + (result.messageUId ? ' · ' + result.messageUId : '') + ' · ' + fmtTime(nextReceipt.sentTime) + (result.duplicate ? '（与近期内容重复，未重复投递）' : '')
+            });
+            try {
+              const fresh = await call('getCase', { caseId: caseId });
+              if (fresh) setLoad({ id: caseId, item: fresh, loading: false, error: '' });
+            } catch {
+              /* 刷新失败不影响已成功的发送回执 */
+            }
+            app.refreshCases();
+            return { ok: true, receipt: nextReceipt };
+          }
+          const message = (result && (result.message || result.code)) || '发送失败';
+          app.notify({ tone: 'error', text: '发送失败：' + message });
+          return { ok: false, error: message };
+        } catch (error) {
+          app.notify({ tone: 'error', text: '发送结果未知：' + errorText(error) + '。请先在客户端确认是否已发出，再决定是否重试。' });
+          return { ok: false, error: errorText(error), unknown: true };
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { sending: false }));
+        }
+      }, [app, caseId, patchDraft]);
+
+      const prepareFollowup = useCallback(() => {
+        const item = loadRef.current.item;
+        if (!item) return null;
+        const templates = (app.config && app.config.templates) || [];
+        if (!templates.length) {
+          app.notify({ tone: 'warning', text: '没有可用的固定追问模板，请先在设置里确认配置' });
+          return null;
+        }
+        const context = item.context || {};
+        const question = [item.title, context.lastMessage].filter(Boolean).join(' ');
+        return {
+          caseId: item.id,
+          conversationId: context.conversationId || '',
+          conversationTitle: context.conversationTitle || '未知会话',
+          question: question,
+          templates: templates
+        };
+      }, [app]);
+
+      const followup = useCallback(async (params) => {
+        setOp((prev) => Object.assign({}, prev, { followingUp: true }));
+        try {
+          const result = await call('autoFollowup', {
+            conversationId: params.conversationId,
+            question: params.question,
+            templateId: params.templateId
+          });
+          return result || { ok: false, skipped: true, reasons: ['没有返回结果'] };
+        } catch (error) {
+          return { ok: false, skipped: true, reasons: [errorText(error)] };
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { followingUp: false }));
+        }
+      }, []);
+
+      return {
+        load: load, item: load.item, caseId: caseId,
+        drafts: currentDrafts, activeDraft: activeDraft, activeDraftId: activeDraftId, setActiveDraftId: setActiveDraftId,
+        draftStates: draftStates, activeState: activeState,
+        setDraftText: setDraftText, saveDraft: saveDraft, analyze: analyze, reload: reload,
+        prepareSend: prepareSend, send: send,
+        prepareFollowup: prepareFollowup, followup: followup,
+        receipt: receipt, sentByStatus: sentByStatus, sendResults: sendResults,
+        op: op
+      };
+    }
+
+    // ======================================================================
+    // 办理工作区：界面
+    // ======================================================================
+    function CaseQueue(props) {
+      const app = props.app;
+      const cases = app.cases || [];
+      return h('div', { className: 'epcp-pane epcp-queueCase' },
+        h('div', { className: 'epcp-paneHead' },
+          h('div', { className: 'epcp-paneTitle' }, '办理队列', h('span', { className: 'epcp-paneSub' }, cases.length + ' 个')),
+          h('div', { className: 'epcp-paneActions' },
+            h(IconButton, { icon: 'sync', label: '刷新办理队列', onClick: app.refreshCases })
+          )
+        ),
+        h('div', { className: 'epcp-paneBody' },
+          cases.length
+            ? h('div', { className: 'epcp-list', role: 'list' },
+              cases.map((item) => h('div', { key: item.id, role: 'listitem' },
+                h('button', {
+                  type: 'button',
+                  className: 'epcp-item',
+                  'aria-current': item.id === app.caseId ? 'true' : undefined,
+                  onClick: () => app.openCase(item.id)
+                },
+                  h('div', { className: 'epcp-itemHead' },
+                    h('span', { className: 'epcp-itemTitle' }, item.title || '（无标题）'),
+                    h('span', { className: 'epcp-itemTime' }, relTime(item.createdAt))
+                  ),
+                  h('span', { className: 'epcp-itemTags' },
+                    item.projectId ? h(Badge, { tone: 'brand' }, projectName(app.projects, item.projectId)) : h(Badge, null, '未识别项目'),
+                    h(Badge, { tone: item.status === 'replied' ? 'success' : 'neutral' }, item.status === 'replied' ? '已回复' : item.status === 'analyzed' ? '已分析' : '待处理'),
+                    h('span', { className: 'epcp-meta' }, excerpt((item.context && item.context.conversationTitle) || '', 14))
+                  )
+                )
+              ))
+            )
+            : h(EmptyState, {
+              icon: 'todo',
+              title: '还没有办理记录',
+              description: '在待办或消息里点「开始办理」，这里会保留每次办理的上下文和草稿。'
+            })
+        )
+      );
+    }
+
+    function SourcePane(props) {
+      const item = props.item;
+      const context = (item && item.context) || {};
+      const messages = Array.isArray(context.messages) ? context.messages : [];
+      return h('div', { className: 'epcp-caseCol is-source' },
+        h('div', { className: 'epcp-caseColHead' },
+          h('div', { className: 'epcp-caseColTitle' }, h(Icon, { name: 'chat', size: 14 }), '① 原消息'),
+          h('div', { className: 'epcp-caseColSub' }, messages.length ? messages.length + ' 条（只读）' : '只读')
+        ),
+        h('div', { className: 'epcp-caseBody' },
+          messages.length
+            ? h('div', null, messages.map((message, index) => h('div', {
+              key: message.uid || String(index),
+              className: 'epcp-msg' + (message.from === '我' ? ' isMine' : ''),
+              style: { gridTemplateColumns: '1fr' }
+            },
+              h('div', { className: 'epcp-msgMain' },
+                h('div', { className: 'epcp-msgMeta' },
+                  h('span', { className: 'epcp-msgWho' }, message.from || '对方'),
+                  h('span', null, message.sentTime ? fmtTime(message.sentTime) : '')
+                ),
+                h('div', { className: 'epcp-msgText' }, message.text || '（空消息）')
+              )
+            )))
+            : h(EmptyState, {
+              icon: 'chat',
+              title: '没有可用的原消息',
+              description: '这条 Case 是从其他入口创建的；可以回到消息列表查看完整上下文。'
+            })
+        )
+      );
+    }
+
+    function EvidenceItem(props) {
+      const hit = props.hit;
+      const [open, setOpen] = useState(false);
+      const location = (hit.relative || hit.file || '未知文件') + ':' + (hit.line || 0);
+      return h('div', { className: 'epcp-evidenceItem' },
+        h('button', {
+          type: 'button',
+          className: 'epcp-evidenceLoc',
+          style: { background: 'transparent', border: 0, padding: 0, textAlign: 'left' },
+          'aria-expanded': open ? 'true' : 'false',
+          onClick: () => setOpen(!open),
+          title: location
+        }, location),
+        h('div', { className: 'epcp-evidenceText' + (open ? ' is-open' : '') }, hit.text || '（无命中片段）')
+      );
+    }
+
+    function EvidencePane(props) {
+      const app = props.app;
+      const item = props.item;
+      const context = (item && item.context) || {};
+      const evidence = Array.isArray(context.evidence) ? context.evidence : [];
+      const missing = Array.isArray(context.missing) ? context.missing : [];
+      const facts = context.facts || {};
+      const draft = props.activeDraft;
+      const meta = (draft && draft.aiMeta) || {};
+      const metaMissing = Array.isArray(meta.missing) ? meta.missing : [];
+      const degraded = Boolean(meta.degraded);
+
+      const factItems = [];
+      if (facts.env) factItems.push(h(Badge, { key: 'env', tone: 'warning' }, facts.env));
+      (facts.projectCodes || []).slice(0, 3).forEach((code) => factItems.push(h(Badge, { key: 'code-' + code }, code)));
+      (facts.classes || []).slice(0, 4).forEach((name) => factItems.push(h(Badge, { key: 'cls-' + name }, name)));
+      (facts.errors || []).slice(0, 3).forEach((name) => factItems.push(h(Badge, { key: 'err-' + name, tone: 'danger' }, excerpt(name, 30))));
+      (facts.menus || []).slice(0, 3).forEach((name) => factItems.push(h(Badge, { key: 'menu-' + name }, name)));
+      (facts.tableNames || []).slice(0, 3).forEach((name) => factItems.push(h(Badge, { key: 'tbl-' + name }, name)));
+
+      const allMissing = missing.length ? missing : metaMissing;
+
+      return h('div', { className: 'epcp-caseCol is-evidence' },
+        h('div', { className: 'epcp-caseColHead' },
+          h('div', { className: 'epcp-caseColTitle' }, h(Icon, { name: 'code', size: 14 }), '② 分析与证据'),
+          h('div', { className: 'epcp-caseColSub' }, evidence.length ? '命中 ' + evidence.length + ' 处' : '未命中')
+        ),
+        h('div', { className: 'epcp-caseBody' },
+          h('div', { style: { padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: '10px' } },
+            factItems.length
+              ? h('div', { className: 'epcp-section' },
+                h('h3', { className: 'epcp-sectionTitle' }, '抽取到的事实'),
+                h('div', { className: 'epcp-actions' }, factItems)
+              )
+              : null,
+            allMissing.length
+              ? h(InlineAlert, {
+                tone: 'warning',
+                title: '信息不足，send 前建议先追问',
+                actions: h(Button, { size: 'sm', onClick: () => app.openFollowup(props.caseId) }, '用固定模板追问…')
+              }, h('ul', { style: { margin: 0, paddingLeft: '18px' } },
+                allMissing.map((entry, index) => h('li', { key: index }, entry))
+              ))
+              : null,
+            degraded
+              ? h(InlineAlert, {
+                tone: 'warning',
+                title: '当前草稿是规则兜底生成',
+                actions: h(Button, {
+                  size: 'sm',
+                  icon: 'sync',
+                  loading: props.op && props.op.analyzing,
+                  onClick: props.onAnalyze
+                }, '重试生成')
+              }, '模型生成失败：' + (meta.error || '未返回错误详情') + '。请核对证据后再使用。')
+              : null,
+            !evidence.length
+              ? h(EmptyState, {
+                icon: 'code',
+                title: '未在项目中找到直接依据',
+                description: '可以补充页面地址、报错原文或项目编号后重新生成；也可以切到省版/产品层再检索。'
+              })
+              : h('div', { className: 'epcp-section' },
+                h('h3', { className: 'epcp-sectionTitle' }, '代码命中', h('span', { className: 'epcp-sectionSub' }, '文件与行号来自本地检索结果')),
+                h('div', { className: 'epcp-evidence' },
+                  evidence.map((hit, index) => h(EvidenceItem, { key: (hit.relative || '') + ':' + hit.line + ':' + index, hit: hit }))
+                )
+              )
+          )
+        )
+      );
+    }
+
+    function DraftPane(props) {
+      const app = props.app;
+      const data = props.data;
+      const item = data.item;
+      const draft = data.activeDraft;
+      const state = data.activeState;
+      const receipt = data.receipt;
+      const sent = Boolean(receipt) || data.sentByStatus;
+      const meta = (draft && draft.aiMeta) || {};
+      const text = state ? state.text : '';
+      const dirty = Boolean(state && state.dirty);
+      const stale = Boolean(state && state.stale);
+      const saving = Boolean(state && state.saving);
+      const saveError = state && state.error ? state.error : '';
+
+      useEffect(() => {
+        app.setDirty('case-draft', dirty && !sent);
+        return () => app.setDirty('case-draft', false);
+      }, [dirty, sent, app]);
+
+      if (!draft) {
+        return h('div', { className: 'epcp-caseCol is-draft' },
+          h('div', { className: 'epcp-caseColHead' },
+            h('div', { className: 'epcp-caseColTitle' }, h(Icon, { name: 'send', size: 14 }), '③ 草稿与发送')
+          ),
+          h('div', { className: 'epcp-caseBody' },
+            h(EmptyState, {
+              icon: 'sparkles',
+              title: '还没有草稿',
+              description: '点「生成草稿」让助手检索代码并起草答复；也可以人工撰写。',
+              action: h(Button, {
+                variant: 'primary',
+                icon: 'sparkles',
+                loading: data.op.analyzing,
+                busyText: '正在分析…',
+                onClick: data.analyze
+              }, '生成草稿')
+            })
+          )
+        );
+      }
+
+      const statusLine = !draft
+        ? null
+        : sent
+          ? h('span', { className: 'epcp-draftStatus is-saved' }, h(Icon, { name: 'check', size: 14 }), '已发送，本条草稿不可再次发送')
+          : saving
+            ? h('span', { className: 'epcp-draftStatus' }, h(Spinner, { size: 12, label: '正在保存' }), '正在保存草稿…')
+            : saveError
+              ? h('span', { className: 'epcp-draftStatus is-error' }, h(Icon, { name: 'error', size: 14 }), '保存失败：' + saveError)
+              : dirty
+                ? h('span', { className: 'epcp-draftStatus is-dirty' }, h(Icon, { name: 'info', size: 14 }), '未保存更改 · Ctrl/Cmd+S 保存')
+                : h('span', { className: 'epcp-draftStatus is-saved' }, h(Icon, { name: 'check', size: 14 }), '已保存 · ' + fmtClock(state ? state.savedAt : draft.createdAt));
+
+      return h('div', { className: 'epcp-caseCol is-draft' },
+        h('div', { className: 'epcp-caseColHead' },
+          h('div', { className: 'epcp-caseColTitle' }, h(Icon, { name: 'send', size: 14 }), '③ 草稿与发送'),
+          h('div', { className: 'epcp-caseColSub' },
+            h('select', {
+              className: 'epcp-select',
+              style: { height: '26px', fontSize: '12px' },
+              'aria-label': '选择草稿版本',
+              value: draft.id,
+              onChange: (event) => data.setActiveDraftId(event.target.value)
+            },
+              data.drafts.map((entry, index) => h('option', { key: entry.id, value: entry.id },
+                '草稿 v' + (data.drafts.length - index) + ' · ' + fmtTime(entry.createdAt)
+              ))
+            )
+          )
+        ),
+        h('div', { className: 'epcp-draftBar' },
+          h(Badge, { tone: sent ? 'success' : meta.degraded ? 'warning' : 'brand' },
+            sent ? '已发送' : meta.degraded ? '规则兜底' : dirty ? '人工已修改' : 'AI 生成'),
+          statusLine,
+          stale ? h(Badge, { tone: 'warning' }, '来源已更新，发送前请重新核对') : null
+        ),
+        h('div', { className: 'epcp-editor' },
+          h('label', { className: 'epcp-srOnly', htmlFor: 'epcp-draft-text' }, '草稿正文'),
+          h('textarea', {
+            id: 'epcp-draft-text',
+            className: 'epcp-textarea is-mono',
+            value: text,
+            readOnly: sent,
+            disabled: sent,
+            placeholder: '在这里撰写答复，或点「重新生成」让助手起草',
+            onChange: (event) => data.setDraftText(draft.id, event.target.value),
+            onKeyDown: (event) => {
+              if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+                event.preventDefault();
+                data.saveDraft(draft.id);
+              }
+            }
+          }),
+          receipt
+            ? h('div', { className: 'epcp-receipt' },
+              '已发送 · UID ' + (receipt.messageUId || '（客户端未回传）') +
+              ' · ' + fmtTime(receipt.sentTime) +
+              (receipt.duplicate ? ' · 内容与近期重复，未重复投递' : '') +
+              ' · 可在「审计」查看记录'
+            )
+            : data.sentByStatus
+              ? h('div', { className: 'epcp-receipt' }, '这条草稿此前已发送（UID ' + (draft.sentUid || '未知') + '）。如需补发请点「重新生成」得到新草稿。')
+              : null
+        ),
+        h('div', { className: 'epcp-send' },
+          h('div', { className: 'epcp-sendTarget' },
+            h('span', { className: 'epcp-sendTargetLabel' }, '发送至：'),
+            h('span', { className: 'epcp-strong' }, (item.context && item.context.conversationTitle) || '未知会话'),
+            h('span', { className: 'epcp-meta' }, 'EpointMsg / 本机客户端'),
+            dirty ? h(Badge, { tone: 'warning' }, '有未保存修改，发送前会自动保存') : null
+          ),
+          h('div', { className: 'epcp-actions' },
+            h(Button, {
+              icon: 'save',
+              loading: saving,
+              busyText: '保存中',
+              disabled: sent || !dirty,
+              onClick: () => data.saveDraft(draft.id)
+            }, '保存草稿'),
+            h(Button, {
+              icon: 'sparkles',
+              loading: data.op.analyzing,
+              busyText: '正在分析…',
+              disabled: sent,
+              onClick: data.analyze,
+              title: '重新检索代码并生成一份新草稿（会新增草稿版本）'
+            }, '重新生成'),
+            h(Button, {
+              icon: 'bell',
+              disabled: sent,
+              onClick: () => app.openFollowup(item.id)
+            }, '固定模板追问…'),
+            h('span', { className: 'epcp-grow', style: { flex: 1 } }),
+            h(Button, {
+              variant: 'primary',
+              icon: 'eye',
+              disabled: sent || !String(text).trim(),
+              onClick: () => app.openSendPreview(item.id),
+              title: '打开发送前检查：展示最终全文与目标会话'
+            }, '预览并发送')
+          )
+        )
+      );
+    }
+
+    function CaseWorkspace(props) {
+      const app = props.app;
+      const data = props.data;
+      const item = data.item;
+      const [tab, setTab] = useState('draft');
+
+      const tabs = [
+        { value: 'source', label: '原消息' },
+        { value: 'evidence', label: '证据' },
+        { value: 'draft', label: '草稿' }
+      ];
+
+      const narrow = app.widthClass === 'epcp-w-md' || app.widthClass === 'epcp-w-sm';
+
+      if (data.load.loading && !item) {
+        return h('div', { className: 'epcp-pane epcp-detail' },
+          h('div', { style: { padding: '20px' } }, h(Skeleton, { rows: 6, label: '正在打开办理记录…' }))
+        );
+      }
+      if (data.load.error && !item) {
+        return h('div', { className: 'epcp-pane epcp-detail' },
+          h('div', { style: { padding: '20px' } },
+            h(InlineAlert, {
+              tone: 'error',
+              title: '办理记录加载失败',
+              actions: h(Button, { size: 'sm', icon: 'sync', onClick: data.reload }, '重试')
+            }, data.load.error)
+          )
+        );
+      }
+      if (!item) {
+        return h('div', { className: 'epcp-pane epcp-detail' },
+          h(Placeholder, { icon: 'todo' }, '从左侧办理队列选择一个 Case，或在待办/消息里开始办理。')
+        );
+      }
+
+      const context = item.context || {};
+      return h('div', { className: 'epcp-pane epcp-detail' },
+        h('div', { className: 'epcp-paneHead' },
+          h('div', { className: 'epcp-paneTitle' },
+            h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.title || '（无标题）'),
+            item.projectId ? h(Badge, { tone: 'brand' }, projectName(app.projects, item.projectId)) : h(Badge, { tone: 'warning' }, '未识别项目'),
+            h(Badge, null, context.conversationTitle || '未知会话')
+          ),
+          h('div', { className: 'epcp-paneActions' },
+            h(Button, {
+              size: 'sm',
+              icon: 'sparkles',
+              loading: data.op.analyzing,
+              busyText: '分析中',
+              onClick: data.analyze
+            }, '重新分析')
+          )
+        ),
+        narrow
+          ? h('div', { className: 'epcp-filters' },
+            h(Segmented, { label: '办理视图', value: tab, options: tabs, onChange: setTab })
+          )
+          : null,
+        narrow
+          ? h('div', { className: 'epcp-caseCols' },
+            tab === 'source' ? h(SourcePane, { item: item }) : null,
+            tab === 'evidence' ? h(EvidencePane, { item: item, app: app, caseId: item.id, activeDraft: data.activeDraft, op: data.op, onAnalyze: data.analyze }) : null,
+            tab === 'draft' ? h(DraftPane, { item: item, app: app, data: data }) : null
+          )
+          : h('div', { className: 'epcp-caseCols' },
+            h(SourcePane, { item: item }),
+            h(EvidencePane, { item: item, app: app, caseId: item.id, activeDraft: data.activeDraft, op: data.op, onAnalyze: data.analyze }),
+            h(DraftPane, { item: item, app: app, data: data })
+          )
+      );
+    }
+
+    // ======================================================================
+    // 任务清单
+    // ======================================================================
+    const REPORT_FORMATS = [
+      { value: 'excel', label: 'Excel' },
+      { value: 'markdown', label: 'Markdown' },
+      { value: 'json', label: 'JSON' }
+    ];
+
+    function ReportPage(props) {
+      const app = props.app;
+      const config = app.config;
+      const [report, setReport] = useState(null);
       const [from, setFrom] = useState(today(-6));
       const [to, setTo] = useState(today(0));
-      const [perDay, setPerDay] = useState((props.config && props.config.config && props.config.config.perDayTasks) || 5);
-      const [busy, setBusy] = useState(false);
+      const [perDay, setPerDay] = useState((config && config.config && config.config.perDayTasks) || 5);
+      const [loaded, setLoaded] = useState(false);
       const [error, setError] = useState('');
+      const [notice, setNotice] = useState('');
+      const [op, setOp] = useState({ generating: false, exporting: '', regenerating: '', saving: false });
       const [editing, setEditing] = useState(null);
       const [draft, setDraft] = useState({ title: '', content: '' });
+      const guardRef = useRef(null);
+      if (!guardRef.current) guardRef.current = createLatestGuard();
 
       useEffect(() => {
-        if (props.report) setReport(props.report);
-      }, [props.report]);
-
-      useEffect(() => {
-        if (report) return;
-        call('latestReport').then((data) => { if (data) setReport(data); }).catch(() => {});
+        const accept = guardRef.current();
+        call('latestReport')
+          .then((data) => {
+            if (!accept()) return;
+            if (data) setReport(data);
+            setLoaded(true);
+          })
+          .catch((loadError) => {
+            if (!accept()) return;
+            setError(errorText(loadError));
+            setLoaded(true);
+          });
       }, []);
 
       const generate = async () => {
-        setBusy(true);
+        setOp((prev) => Object.assign({}, prev, { generating: true }));
         setError('');
+        setNotice('');
         try {
-          setReport(await call('generateReport', { from, to, perDay: Number(perDay), includeWeekend: false }));
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
+          const data = await call('generateReport', { from: from, to: to, perDay: Number(perDay), includeWeekend: false });
+          setReport(data);
+          setNotice('已按 ' + from + ' ~ ' + to + ' 生成任务清单（不沿用消息关键词/类型筛选）。');
+          app.notify({ tone: 'success', text: '任务清单已生成' });
+        } catch (genError) {
+          setError(errorText(genError));
+          app.notify({ tone: 'error', text: '生成任务清单失败' });
         } finally {
-          setBusy(false);
+          setOp((prev) => Object.assign({}, prev, { generating: false }));
         }
       };
 
       const regenerateDay = async (day) => {
         if (!report) return;
-        setBusy(true);
+        setOp((prev) => Object.assign({}, prev, { regenerating: day }));
+        setError('');
+        setNotice('');
         try {
-          setReport(await call('regenerateReportDay', { reportId: report.id, day }));
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
+          const data = await call('regenerateReportDay', { reportId: report.id, day: day });
+          setReport(data);
+          setNotice('已重新生成 ' + day + ' 的任务。');
+        } catch (regenError) {
+          setError(errorText(regenError));
         } finally {
-          setBusy(false);
+          setOp((prev) => Object.assign({}, prev, { regenerating: '' }));
         }
       };
 
-      const saveEdit = async () => {
+      useEffect(() => {
+        app.setDirty('report-edit', Boolean(editing));
+        return () => app.setDirty('report-edit', false);
+      }, [editing, app]);
+
+      const startEdit = (item) => {
+        setEditing(item.id);
+        setDraft({ title: item.title, content: item.content });
+        setError('');
+      };
+
+      const saveEdit = async (item) => {
         if (!editing) return;
+        setOp((prev) => Object.assign({}, prev, { saving: true }));
+        setError('');
         try {
-          setReport(await call('updateReportItem', { itemId: editing.id, patch: draft }));
+          const data = await call('updateReportItem', { itemId: item.id, patch: { title: draft.title, content: draft.content } });
+          setReport(data);
           setEditing(null);
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
+          app.notify({ tone: 'success', text: '任务条目已保存' });
+        } catch (saveError) {
+          setError('保存失败：' + errorText(saveError) + '（修改仍在编辑框中）');
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { saving: false }));
         }
       };
 
       const exportAs = async (format) => {
         if (!report) return;
+        setOp((prev) => Object.assign({}, prev, { exporting: format }));
+        setError('');
+        setNotice('');
         try {
-          const result = await call('exportReport', { reportId: report.id, format });
-          setError('');
-          alert(`已导出到：${result.path}`);
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
+          const result = await call('exportReport', { reportId: report.id, format: format });
+          setNotice('已导出到 ' + (result && result.path ? result.path : '未知路径'));
+        } catch (exportError) {
+          setError('导出失败：' + errorText(exportError));
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { exporting: '' }));
         }
       };
 
       const days = report && report.days ? Object.keys(report.days).sort() : [];
+      const total = report && Array.isArray(report.items) ? report.items.length : 0;
 
-      return h('div', null,
-        h('div', { className: 'epcp-toolbar' },
-          h(Field, { label: '区间' },
-            h('input', { className: 'epcp-input', type: 'date', value: from, onChange: (e) => setFrom(e.target.value) }),
-            h('span', { className: 'epcp-meta' }, '至'),
-            h('input', { className: 'epcp-input', type: 'date', value: to, onChange: (e) => setTo(e.target.value) })
+      return h('div', { className: 'epcp-pageScroll' },
+        h('div', { className: 'epcp-pageHead' },
+          h('div', null,
+            h('h1', { className: 'epcp-pageTitle' }, '任务清单'),
+            h('p', { className: 'epcp-pageSub' }, '按真实参与记录整理我做过什么，用于工时填报；与待办状态相互独立。')
           ),
-          h(Field, { label: '每天条数' },
-            h('select', { className: 'epcp-select', value: perDay, onChange: (e) => setPerDay(e.target.value) },
-              [4, 5, 6].map((n) => h('option', { key: n, value: n }, `${n} 条`))
-            )
-          ),
-          h('span', { className: 'epcp-spacer', style: { flex: 1 } }),
-          h(Btn, { variant: 'primary', onClick: generate, disabled: busy }, busy ? '生成中…' : '生成任务清单'),
-          report ? h(Btn, { onClick: () => exportAs('excel') }, '导出 Excel') : null,
-          report ? h(Btn, { onClick: () => exportAs('markdown') }, '导出 MD') : null,
-          report ? h(Btn, { onClick: () => exportAs('json') }, '导出 JSON') : null
+          h('div', { className: 'epcp-pageHeadActions' },
+            h(Button, {
+              variant: 'primary',
+              icon: 'sparkles',
+              loading: op.generating,
+              busyText: '生成中…',
+              disabled: !loaded,
+              onClick: generate
+            }, '生成任务清单'),
+            report
+              ? REPORT_FORMATS.map((format) => h(Button, {
+                key: format.value,
+                size: 'sm',
+                icon: 'download',
+                loading: op.exporting === format.value,
+                busyText: '导出中',
+                onClick: () => exportAs(format.value),
+                title: '导出为 ' + format.label
+              }, format.label))
+              : null
+          )
         ),
-        error ? h('div', { className: 'epcp-error' }, error) : null,
+        h('div', { className: 'epcp-filters', style: { border: '1px solid var(--epcp-border)', borderRadius: '8px', padding: '12px', marginBottom: '12px', background: 'var(--epcp-surface)' } },
+          h('div', { className: 'epcp-row' },
+            h('label', { className: 'epcp-field' },
+              h('span', { className: 'epcp-fieldLabel' }, '日期区间'),
+              h('span', { className: 'epcp-row' },
+                h('input', {
+                  className: 'epcp-input',
+                  type: 'date',
+                  'aria-label': '起始日期',
+                  value: from,
+                  onChange: (event) => setFrom(event.target.value)
+                }),
+                h('span', { className: 'epcp-meta' }, '至'),
+                h('input', {
+                  className: 'epcp-input',
+                  type: 'date',
+                  'aria-label': '结束日期',
+                  value: to,
+                  onChange: (event) => setTo(event.target.value)
+                })
+              )
+            ),
+            h('label', { className: 'epcp-field' },
+              h('span', { className: 'epcp-fieldLabel' }, '每天条数'),
+              h('select', {
+                className: 'epcp-select',
+                value: perDay,
+                onChange: (event) => setPerDay(event.target.value)
+              }, [4, 5, 6].map((count) => h('option', { key: count, value: count }, count + ' 条')))
+            ),
+            h('p', { className: 'epcp-meta', style: { maxWidth: '420px' } },
+              '按该日期区间内我参与的消息生成，不沿用消息页的关键词/类型筛选；当前接口按工作日生成。'
+            )
+          )
+        ),
+        error ? h(InlineAlert, { tone: 'error', title: '操作失败' }, error) : null,
+        notice ? h('div', { className: 'epcp-notice' }, h(InlineAlert, { tone: 'success' }, notice)) : null,
         report
-          ? h('div', { className: 'epcp-note' }, `当前清单：${report.fromDate} ~ ${report.toDate}（第 ${report.version} 版，${(report.items || []).length} 条）`)
-          : h(Empty, null, '还没有任务清单，选择区间后点「生成任务清单」'),
-        days.map((day) => h('div', { key: day },
-          h('div', { className: 'epcp-day' },
-            h('span', null, day),
-            h('span', { className: 'epcp-meta' }, `${report.days[day].length} 条`),
-            h('span', { className: 'epcp-spacer', style: { flex: 1 } }),
-            h(Btn, { onClick: () => regenerateDay(day), disabled: busy }, '重生成这天')
-          ),
-          report.days[day].map((item) => h('div', { key: item.id, className: 'epcp-item' },
-            editing && editing.id === item.id
-              ? h('div', null,
-                  h('input', { className: 'epcp-input', style: { width: '100%', marginBottom: '6px' }, value: draft.title, onChange: (e) => setDraft({ ...draft, title: e.target.value }) }),
-                  h('textarea', { className: 'epcp-textarea', style: { minHeight: '90px' }, value: draft.content, onChange: (e) => setDraft({ ...draft, content: e.target.value }) }),
-                  h('div', { className: 'epcp-toolbar', style: { marginTop: '6px', marginBottom: 0 } },
-                    h(Btn, { variant: 'primary', onClick: saveEdit }, '保存'),
-                    h(Btn, { onClick: () => setEditing(null) }, '取消')
+          ? h('div', { className: 'epcp-card', style: { marginTop: '12px' } },
+            h('div', { className: 'epcp-cardHead' },
+              h('span', { className: 'epcp-cardTitle' }, '当前清单'),
+              h(Badge, { tone: 'brand' }, '第 ' + report.version + ' 版'),
+              h(Badge, null, report.fromDate + ' ~ ' + report.toDate),
+              h(Badge, null, total + ' 条'),
+              h(Badge, { tone: report.status === 'ready' ? 'success' : 'neutral' }, report.status === 'ready' ? '已生成' : report.status),
+              h('span', { className: 'epcp-grow', style: { flex: 1 } }),
+              h('span', { className: 'epcp-meta' }, '生成于 ' + fmtTime(report.createdAt))
+            )
+          )
+          : loaded
+            ? h(EmptyState, {
+              icon: 'report',
+              title: '还没有任务清单',
+              description: '选择日期区间后点「生成任务清单」；生成后可逐条编辑并导出为工时材料。'
+            })
+            : h(Skeleton, { rows: 5, label: '正在读取最近一份清单…' }),
+        days.map((day) => {
+          const items = report.days[day] || [];
+          const overtime = items.some((item) => item.overtime);
+          return h('div', { key: day, className: 'epcp-dayGroup' },
+            h('div', { className: 'epcp-dayGroupHead' },
+              h('span', { className: 'epcp-dayTitle' }, dayText(day)),
+              h('span', { className: 'epcp-dayCount' }, items.length + ' 条'),
+              overtime ? h(Badge, { tone: 'warning' }, '加班/周末') : null,
+              h('span', { className: 'epcp-dayActions' },
+                h(Button, {
+                  size: 'sm',
+                  icon: 'sync',
+                  loading: op.regenerating === day,
+                  busyText: '生成中',
+                  onClick: () => regenerateDay(day)
+                }, '重新生成这天')
+              )
+            ),
+            h('div', { className: 'epcp-tableWrap' },
+              h('table', { className: 'epcp-table' },
+                h('caption', { className: 'epcp-srOnly' }, dayText(day) + ' 的任务'),
+                h('thead', null,
+                  h('tr', null,
+                    h('th', { className: 'is-num', scope: 'col' }, '序号'),
+                    h('th', { scope: 'col', style: { width: '260px' } }, '任务名称'),
+                    h('th', { scope: 'col' }, '工作内容'),
+                    h('th', { scope: 'col', style: { width: '88px' } }, '状态'),
+                    h('th', { className: 'is-ops', scope: 'col' }, '操作')
                   )
+                ),
+                h('tbody', null,
+                  items.map((item) => h(React.Fragment, { key: item.id },
+                    h('tr', null,
+                      h('td', { className: 'is-num' }, String(item.seq).padStart(2, '0')),
+                      h('td', null, item.title),
+                      h('td', null, h('div', { style: { whiteSpace: 'pre-wrap' } }, item.content)),
+                      h('td', null, item.edited ? h(Badge, { tone: 'brand' }, '已编辑') : h(Badge, null, '已生成')),
+                      h('td', { className: 'is-ops' },
+                        h(Button, {
+                          size: 'sm',
+                          variant: 'ghost',
+                          onClick: () => (editing === item.id ? setEditing(null) : startEdit(item))
+                        }, editing === item.id ? '收起' : '编辑')
+                      )
+                    ),
+                    editing === item.id
+                      ? h('tr', null,
+                        h('td', { colSpan: 5 },
+                          h('div', { className: 'epcp-inlineEdit' },
+                            h('label', { className: 'epcp-field' },
+                              h('span', { className: 'epcp-fieldLabel' }, '任务名称'),
+                              h('input', {
+                                className: 'epcp-input is-block',
+                                value: draft.title,
+                                onChange: (event) => setDraft(Object.assign({}, draft, { title: event.target.value }))
+                              })
+                            ),
+                            h('label', { className: 'epcp-field' },
+                              h('span', { className: 'epcp-fieldLabel' }, '工作内容'),
+                              h('textarea', {
+                                className: 'epcp-textarea',
+                                style: { minHeight: '96px' },
+                                value: draft.content,
+                                onChange: (event) => setDraft(Object.assign({}, draft, { content: event.target.value }))
+                              })
+                            ),
+                            h('div', { className: 'epcp-actions' },
+                              h(Button, {
+                                variant: 'primary',
+                                size: 'sm',
+                                loading: op.saving,
+                                busyText: '保存中',
+                                onClick: () => saveEdit(item)
+                              }, '保存'),
+                              h(Button, { size: 'sm', onClick: () => setEditing(null) }, '取消')
+                            )
+                          )
+                        )
+                      )
+                      : null
+                  ))
                 )
-              : h('div', null,
-                  h('div', { className: 'epcp-card-head' },
-                    h('span', { className: 'epcp-mono' }, String(item.seq).padStart(2, '0')),
-                    h('span', { className: 'epcp-card-title' }, item.title),
-                    item.overtime ? h('span', { className: 'epcp-tag epcp-tag-warn' }, '加班') : null,
-                    item.edited ? h('span', { className: 'epcp-tag' }, '已编辑') : null,
-                    h('span', { className: 'epcp-spacer', style: { flex: 1 } }),
-                    h(Btn, { onClick: () => { setEditing(item); setDraft({ title: item.title, content: item.content }); } }, '编辑')
-                  ),
-                  h('div', { className: 'epcp-preview' }, item.content)
-                )
-          ))
-        ))
-      );
-    }
-
-    // ---------- 办理工作台 ----------
-    function CaseTab(props) {
-      const [item, setItem] = useState(props.caseItem || null);
-      const [busy, setBusy] = useState(false);
-      const [error, setError] = useState('');
-      const [draftText, setDraftText] = useState('');
-
-      useEffect(() => {
-        if (props.caseItem) setItem(props.caseItem);
-      }, [props.caseItem]);
-
-      useEffect(() => {
-        if (item && item.drafts && item.drafts.length) setDraftText(item.drafts[0].content || '');
-      }, [item]);
-
-      const analyze = async () => {
-        if (!item) return;
-        setBusy(true);
-        setError('');
-        try {
-          const result = await call('analyzeCase', { caseId: item.id });
-          setItem(result.case);
-          setDraftText(result.draft ? result.draft.content : '');
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        } finally {
-          setBusy(false);
-        }
-      };
-
-      const saveDraft = async () => {
-        if (!item || !item.drafts || !item.drafts.length) return;
-        try {
-          await call('updateDraft', { draftId: item.drafts[0].id, content: draftText });
-          setError('');
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      };
-
-      const send = async () => {
-        if (!item || !item.drafts || !item.drafts.length) return;
-        if (!confirm(`确认把这条答复发送到「${item.context.conversationTitle || ''}」？发送后会带 AI 标注。`)) return;
-        setBusy(true);
-        try {
-          await call('updateDraft', { draftId: item.drafts[0].id, content: draftText });
-          const result = await call('sendDraft', { draftId: item.drafts[0].id, confirm: true });
-          if (result.ok) {
-            alert(`已发送${result.messageUId ? `（${result.messageUId}）` : ''}`);
-            const fresh = await call('getCase', { caseId: item.id });
-            setItem(fresh);
-          } else {
-            setError(result.message || result.code || '发送失败');
-          }
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        } finally {
-          setBusy(false);
-        }
-      };
-
-      const makeFollowup = async () => {
-        if (!item) return;
-        if (!confirm('把这条草稿改成固定模板追问并自动发送？')) return;
-        try {
-          const result = await call('autoFollowup', { conversationId: item.context.conversationId, question: item.context.lastMessage || item.title });
-          if (result.ok) alert('追问已自动发送');
-          else alert(`未自动发送：${(result.reasons || []).join('；') || '不满足条件'}`);
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      };
-
-      if (!item) {
-        return h('div', null,
-          h(Empty, null, '在「消息整理」或「待办」里点「去办理」创建 Case'),
-          h('div', { className: 'epcp-toolbar' },
-            h(Btn, { onClick: async () => {
-              try {
-                const list = await call('listCases');
-                if (list && list.length) setItem(list[0]);
-                else setError('还没有 Case');
-              } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
-            } }, '打开最近一个 Case')
-          ),
-          error ? h('div', { className: 'epcp-error' }, error) : null
-        );
-      }
-
-      const meta = (item.drafts && item.drafts[0] && item.drafts[0].aiMeta) || {};
-      return h('div', null,
-        h('div', { className: 'epcp-toolbar' },
-          h('span', { className: 'epcp-card-title' }, item.title),
-          h('span', { className: 'epcp-tag' }, projectName((props.config && props.config.projects) || [], item.projectId) || '未识别项目'),
-          h('span', { className: 'epcp-meta' }, item.context.conversationTitle || ''),
-          h('span', { className: 'epcp-spacer', style: { flex: 1 } }),
-          h(Btn, { variant: 'primary', onClick: analyze, disabled: busy }, busy ? '分析中…' : '重新生成')
-        ),
-        error ? h('div', { className: 'epcp-error' }, error) : null,
-        item.context.lastMessage ? h('div', { className: 'epcp-note' }, item.context.lastMessage) : null,
-        meta.evidence !== undefined ? h('div', { className: 'epcp-meta', style: { marginTop: '6px' } }, `代码命中 ${meta.evidence} 处${(meta.missing || []).length ? ` · 待补充：${meta.missing.join('；')}` : ''}`) : null,
-        h('div', { style: { marginTop: '10px' } },
-          h('textarea', { className: 'epcp-textarea', value: draftText, placeholder: '点「重新生成」让 AI 检索代码并起草答复', onChange: (e) => setDraftText(e.target.value) })
-        ),
-        h('div', { className: 'epcp-toolbar', style: { marginTop: '8px' } },
-          h(Btn, { variant: 'primary', onClick: send, disabled: busy || !draftText.trim() }, '发送（人工确认）'),
-          h(Btn, { onClick: saveDraft, disabled: busy || !draftText.trim() }, '保存草稿'),
-          h(Btn, { onClick: makeFollowup, disabled: busy }, '改为追问')
-        )
-      );
-    }
-
-    // ---------- 审计 ----------
-    function AuditTab() {
-      const [rows, setRows] = useState([]);
-      const [error, setError] = useState('');
-      const load = useCallback(async () => {
-        try {
-          setRows(await call('listAudit', { limit: 300 }));
-          setError('');
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      }, []);
-      useEffect(() => { load(); }, [load]);
-      return h('div', null,
-        h('div', { className: 'epcp-toolbar' },
-          h(Btn, { onClick: load }, '刷新'),
-          h('span', { className: 'epcp-meta' }, '发送、草稿、扫描、忽略与配置变更都在这里留痕')
-        ),
-        error ? h('div', { className: 'epcp-error' }, error) : null,
-        rows.map((row) => h('div', { key: row.id, className: 'epcp-item' },
-          h('div', { className: 'epcp-card-head' },
-            h('span', { className: 'epcp-tag' }, row.action),
-            h('span', { className: 'epcp-tag ' + (row.result === 'ok' ? 'epcp-tag-ok' : 'epcp-tag-warn') }, row.result),
-            h('span', { className: 'epcp-spacer', style: { flex: 1 } }),
-            h('span', { className: 'epcp-meta' }, fmtTime(row.createdAt))
-          ),
-          h('div', { className: 'epcp-mono epcp-preview' }, row.target || ''),
-          row.payload ? h('div', { className: 'epcp-mono epcp-meta', style: { marginTop: '4px' } }, JSON.stringify(row.payload).slice(0, 300)) : null
-        ))
-      );
-    }
-
-    // ---------- 设置 ----------
-    function SettingsTab(props) {
-      const [words, setWords] = useState('');
-      const [message, setMessage] = useState('');
-      const loaded = Boolean(props.config && Array.isArray(props.config.sensitiveWords));
-      // 配置是异步拉取的，拿到后再回填，避免用空值覆盖掉已有词表
-      useEffect(() => {
-        if (loaded) setWords(props.config.sensitiveWords.join('、'));
-      }, [loaded, props.config]);
-      const save = async () => {
-        if (!loaded) {
-          setMessage('配置还没加载完，稍后再试');
-          return;
-        }
-        try {
-          const list = words.split(/[、,，\s]+/).map((word) => word.trim()).filter(Boolean);
-          if (!list.length) {
-            setMessage('敏感词不能为空：清空会让自动发送失去保护');
-            return;
-          }
-          await call('updateSensitiveWords', { words: list });
-          setMessage(`已保存 ${list.length} 个敏感词`);
-        } catch (err) {
-          setMessage(err instanceof Error ? err.message : String(err));
-        }
-      };
-      // getSettings 返回 { config, projects, templates, sensitiveWords }，运行参数在 config 下
-      const runtime = (props.config && props.config.config) || {};
-      return h('div', null,
-        h('div', { className: 'epcp-grid2' },
-          h('div', { className: 'epcp-card' },
-            h('div', { className: 'epcp-card-title' }, '运行配置'),
-            h('div', { className: 'epcp-meta', style: { lineHeight: '1.9', marginTop: '6px' } },
-              h('div', null, `MCP 端口：${runtime.mcpPort}`),
-              h('div', null, `同步间隔：${runtime.syncIntervalSec} 秒`),
-              h('div', null, `扫描间隔：${runtime.scanIntervalSec} 秒`),
-              h('div', null, `每天任务条数：${runtime.perDayTasks}`),
-              h('div', null, `自动追问：${runtime.autoFollowup ? '开启' : '关闭'}（单会话每日 ≤${runtime.autoFollowupDailyLimit} 条）`)
-            ),
-            h('div', { className: 'epcp-note', style: { marginTop: '8px' } }, '改这些要编辑插件的 cordis.patch.yml 配置后重启会话')
-          ),
-          h('div', { className: 'epcp-card' },
-            h('div', { className: 'epcp-card-title' }, '自动发送敏感词'),
-            h('textarea', { className: 'epcp-textarea', style: { minHeight: '90px', marginTop: '6px' }, value: words, onChange: (e) => setWords(e.target.value) }),
-            h('div', { className: 'epcp-toolbar', style: { marginTop: '6px', marginBottom: 0 } },
-              h(Btn, { variant: 'primary', onClick: save }, '保存'),
-              message ? h('span', { className: 'epcp-meta' }, message) : null
-            ),
-            h('div', { className: 'epcp-note', style: { marginTop: '8px' } }, '正文命中任一敏感词时，自动追问会转人工确认')
-          )
-        ),
-        h('div', { className: 'epcp-card', style: { marginTop: '10px' } },
-          h('div', { className: 'epcp-card-title' }, '固定追问模板'),
-          ((props.config && props.config.templates) || []).map((template) =>
-            h('div', { key: template.id, className: 'epcp-item' },
-              h('div', { className: 'epcp-card-title' }, template.name),
-              h('div', { className: 'epcp-preview' }, template.text)
+              )
             )
-          )
-        ),
-        h('div', { className: 'epcp-card', style: { marginTop: '10px' } },
-          h('div', { className: 'epcp-card-title' }, '项目映射'),
-          (((props.config && props.config.projects) || [])).map((project) =>
-            h('div', { key: project.id, className: 'epcp-item' },
-              h('div', { className: 'epcp-card-title' }, project.name),
-              h('div', { className: 'epcp-meta' }, `别名：${(project.aliases || []).join('、')}`),
-              h('div', { className: 'epcp-meta epcp-mono' }, `关键词：${(project.keywords || []).join(' ')}`)
-            )
-          )
-        )
+          );
+        })
       );
     }
 
-    // ---------- 面板 ----------
-    const TABS = [
-      { key: 'digest', label: '消息整理' },
-      { key: 'todos', label: '待办' },
-      { key: 'report', label: '任务清单' },
-      { key: 'case', label: '办理工作台' },
-      { key: 'audit', label: '审计' },
-      { key: 'settings', label: '设置' }
+    // ======================================================================
+    // 审计
+    // ======================================================================
+    const AUDIT_ACTIONS = [
+      { value: '', label: '全部动作' },
+      { value: 'send.ok', label: '发送成功' },
+      { value: 'send.fail', label: '发送失败' },
+      { value: 'send.auto.skipped', label: '自动发送被拦截' },
+      { value: 'todo.create', label: '生成待办' },
+      { value: 'todo.dismiss', label: '忽略待办' },
+      { value: 'case.analyze', label: '分析案件' },
+      { value: 'settings.sensitiveWords', label: '修改敏感词' }
+    ];
+    const AUDIT_RESULTS = [
+      { value: '', label: '全部结果' },
+      { value: 'ok', label: '成功' },
+      { value: 'fail', label: '失败' },
+      { value: 'skip', label: '跳过' }
     ];
 
-    function Panel() {
-      const [tab, setTab] = useState('digest');
-      const [status, setStatus] = useState(null);
-      const [config, setConfig] = useState(null);
-      const [report, setReport] = useState(null);
-      const [caseItem, setCaseItem] = useState(null);
-      const [toast, setToast] = useState('');
-      const [busy, setBusy] = useState(false);
+    function AuditPage() {
+      const [rows, setRows] = useState([]);
+      const [loading, setLoading] = useState(false);
+      const [error, setError] = useState('');
+      const [loadedAt, setLoadedAt] = useState(0);
+      const [filter, setFilter] = useState({ from: '', to: '', action: '', result: '', keyword: '' });
+      const [expanded, setExpanded] = useState('');
+      const guardRef = useRef(null);
+      if (!guardRef.current) guardRef.current = createLatestGuard();
 
-      const loadStatus = useCallback(async () => {
+      const load = useCallback(async () => {
+        const accept = guardRef.current();
+        setLoading(true);
         try {
-          setStatus(await call('status'));
+          const data = await call('listAudit', {
+            from: filter.from ? new Date(filter.from + 'T00:00:00').getTime() : undefined,
+            to: filter.to ? new Date(filter.to + 'T23:59:59').getTime() : undefined,
+            action: filter.action || undefined,
+            limit: 300
+          });
+          if (!accept()) return;
+          setRows(Array.isArray(data) ? data : []);
+          setError('');
+          setLoadedAt(Date.now());
+        } catch (loadError) {
+          if (accept()) setError(errorText(loadError));
+        } finally {
+          if (accept()) setLoading(false);
+        }
+      }, [filter.from, filter.to, filter.action]);
+
+      useEffect(() => {
+        load();
+      }, [load]);
+
+      const keyword = filter.keyword.trim().toLowerCase();
+      const visible = rows.filter((row) => {
+        if (filter.result && row.result !== filter.result) return false;
+        if (!keyword) return true;
+        const haystack = [row.action, row.target, row.operator, prettyJson(row.payload)].join(' ').toLowerCase();
+        return haystack.indexOf(keyword) >= 0;
+      });
+
+      return h('div', { className: 'epcp-pageScroll' },
+        h('div', { className: 'epcp-pageHead' },
+          h('div', null,
+            h('h1', { className: 'epcp-pageTitle' }, '审计'),
+            h('p', { className: 'epcp-pageSub' }, '发送、草稿、扫描、忽略与配置变更都在这里留痕；当前显示最近 300 条。')
+          ),
+          h('div', { className: 'epcp-pageHeadActions' },
+            h(Button, { icon: 'sync', loading: loading, busyText: '刷新中', onClick: load }, '刷新')
+          )
+        ),
+        h('div', { className: 'epcp-filters', style: { border: '1px solid var(--epcp-border)', borderRadius: '8px', padding: '12px', marginBottom: '12px', background: 'var(--epcp-surface)' } },
+          h('div', { className: 'epcp-row' },
+            h('label', { className: 'epcp-field' },
+              h('span', { className: 'epcp-fieldLabel' }, '时间区间'),
+              h('span', { className: 'epcp-row' },
+                h('input', {
+                  className: 'epcp-input',
+                  type: 'date',
+                  'aria-label': '审计起始日期',
+                  value: filter.from,
+                  onChange: (event) => setFilter(Object.assign({}, filter, { from: event.target.value }))
+                }),
+                h('span', { className: 'epcp-meta' }, '至'),
+                h('input', {
+                  className: 'epcp-input',
+                  type: 'date',
+                  'aria-label': '审计结束日期',
+                  value: filter.to,
+                  onChange: (event) => setFilter(Object.assign({}, filter, { to: event.target.value }))
+                })
+              )
+            ),
+            h('label', { className: 'epcp-field' },
+              h('span', { className: 'epcp-fieldLabel' }, '动作'),
+              h('select', {
+                className: 'epcp-select',
+                value: filter.action,
+                onChange: (event) => setFilter(Object.assign({}, filter, { action: event.target.value }))
+              }, AUDIT_ACTIONS.map((option) => h('option', { key: option.value, value: option.value }, option.label)))
+            ),
+            h('label', { className: 'epcp-field' },
+              h('span', { className: 'epcp-fieldLabel' }, '结果'),
+              h('select', {
+                className: 'epcp-select',
+                value: filter.result,
+                onChange: (event) => setFilter(Object.assign({}, filter, { result: event.target.value }))
+              }, AUDIT_RESULTS.map((option) => h('option', { key: option.value, value: option.value }, option.label)))
+            ),
+            h('label', { className: 'epcp-field', style: { flex: '1 1 220px' } },
+              h('span', { className: 'epcp-fieldLabel' }, '关键词（仅过滤已加载数据）'),
+              h('input', {
+                className: 'epcp-input is-block',
+                type: 'search',
+                value: filter.keyword,
+                onChange: (event) => setFilter(Object.assign({}, filter, { keyword: event.target.value }))
+              })
+            )
+          )
+        ),
+        error ? h(InlineAlert, {
+          tone: 'error',
+          title: '审计加载失败',
+          actions: h(Button, { size: 'sm', icon: 'sync', onClick: load }, '重试')
+        }, error) : null,
+        loading && !rows.length ? h(Skeleton, { rows: 6, label: '正在读取审计记录…' }) : null,
+        !loading && !error && !rows.length
+          ? h(EmptyState, { icon: 'audit', title: '还没有审计记录', description: '发送、忽略或配置变更后，这里会留下可回查的记录。' })
+          : null,
+        rows.length
+          ? h('div', null,
+            h('p', { className: 'epcp-meta', style: { marginBottom: '8px' } },
+              '当前显示 ' + visible.length + ' 条（本次加载 ' + rows.length + ' 条，加载于 ' + fmtClock(loadedAt) + '）'
+            ),
+            h('div', { className: 'epcp-tableWrap' },
+              h('table', { className: 'epcp-table' },
+                h('thead', null,
+                  h('tr', null,
+                    h('th', { className: 'is-time', scope: 'col' }, '时间'),
+                    h('th', { className: 'is-action', scope: 'col' }, '动作'),
+                    h('th', { scope: 'col' }, '对象'),
+                    h('th', { className: 'is-result', scope: 'col' }, '结果'),
+                    h('th', { scope: 'col', style: { width: '88px' } }, '操作者'),
+                    h('th', { className: 'is-ops', scope: 'col' }, '详情')
+                  )
+                ),
+                h('tbody', null,
+                  visible.map((row) => {
+                    const result = RESULT_META[row.result] || { label: row.result || '—', tone: 'neutral' };
+                    const open = expanded === row.id;
+                    return h(React.Fragment, { key: row.id },
+                      h('tr', null,
+                        h('td', { className: 'is-time' }, fmtTime(row.createdAt)),
+                        h('td', null,
+                          h('div', { className: 'epcp-strong' }, auditActionLabel(row.action)),
+                          h('div', { className: 'epcp-mono epcp-meta' }, row.action)
+                        ),
+                        h('td', { className: 'epcp-mono' }, row.target || '—'),
+                        h('td', null, h(Badge, { tone: result.tone }, result.label)),
+                        h('td', null, row.operator || '—'),
+                        h('td', { className: 'is-ops' },
+                          h(Button, {
+                            size: 'sm',
+                            variant: 'ghost',
+                            'aria-expanded': open ? 'true' : 'false',
+                            onClick: () => setExpanded(open ? '' : row.id)
+                          }, open ? '收起' : '展开')
+                        )
+                      ),
+                      open
+                        ? h('tr', null,
+                          h('td', { colSpan: 6 },
+                            h('div', { className: 'epcp-tableDetail' },
+                              h('div', { className: 'epcp-actions', style: { marginBottom: '6px' } },
+                                h('span', { className: 'epcp-meta' }, '完整 payload'),
+                                h(Button, {
+                                  size: 'sm',
+                                  icon: 'copy',
+                                  onClick: async () => {
+                                    const ok = await copyText(prettyJson(row.payload));
+                                    if (!ok) window.prompt('复制失败，请手动复制：', prettyJson(row.payload));
+                                  }
+                                }, '复制')
+                              ),
+                              h('pre', { className: 'epcp-payload' }, prettyJson(row.payload))
+                            )
+                          )
+                        )
+                        : null
+                    );
+                  })
+                )
+              )
+            )
+          )
+          : null
+      );
+    }
+
+    // ======================================================================
+    // 设置
+    // ======================================================================
+    function SettingsPage(props) {
+      const app = props.app;
+      const config = app.config;
+      const status = app.status;
+      const [words, setWords] = useState('');
+      const [savedWords, setSavedWords] = useState('');
+      const [saveState, setSaveState] = useState({ saving: false, message: '', tone: 'info' });
+      const loaded = Boolean(config && Array.isArray(config.sensitiveWords));
+
+      useEffect(() => {
+        if (!loaded) return;
+        const text = config.sensitiveWords.join('、');
+        setWords(text);
+        setSavedWords(text);
+      }, [loaded, config]);
+
+      const dirty = words !== savedWords;
+
+      useEffect(() => {
+        app.setDirty('settings-words', dirty);
+        return () => app.setDirty('settings-words', false);
+      }, [dirty, app]);
+
+      const save = async () => {
+        if (!loaded) {
+          setSaveState({ saving: false, message: '配置还没加载完，请稍后重试', tone: 'warning' });
+          return;
+        }
+        const list = words.split(/[、,，\s]+/).map((word) => word.trim()).filter(Boolean);
+        if (!list.length) {
+          setSaveState({ saving: false, message: '敏感词不能为空：清空会让自动发送失去保护', tone: 'error' });
+          return;
+        }
+        setSaveState({ saving: true, message: '正在保存…', tone: 'info' });
+        try {
+          await call('updateSensitiveWords', { words: list });
+          const text = list.join('、');
+          setWords(text);
+          setSavedWords(text);
+          setSaveState({ saving: false, message: '已保存 ' + list.length + ' 个敏感词 · ' + fmtClock(Date.now()), tone: 'success' });
+        } catch (saveError) {
+          setSaveState({ saving: false, message: '保存失败：' + errorText(saveError), tone: 'error' });
+        }
+      };
+
+      const runtime = (config && config.config) || {};
+      const bridge = (status && status.bridge) || {};
+      const patch = (status && status.patch) || {};
+      const llm = (status && status.llm) || {};
+
+      return h('div', { className: 'epcp-pageScroll' },
+        h('div', { className: 'epcp-pageHead' },
+          h('div', null,
+            h('h1', { className: 'epcp-pageTitle' }, '设置'),
+            h('p', { className: 'epcp-pageSub' }, '低频配置与诊断。发送安全相关的开关不在这里临时放开。')
+          )
+        ),
+        !config ? h(Skeleton, { rows: 6, label: '正在加载配置…' }) : null,
+        config
+          ? h('div', null,
+            h('section', { className: 'epcp-card' },
+              h('div', { className: 'epcp-cardHead' },
+                h('h2', { className: 'epcp-cardTitle' }, '运行与连接'),
+                h(Badge, { tone: bridge.ok ? 'success' : 'danger' }, bridge.ok ? '客户端已连接' : '客户端未连接'),
+                h(Badge, { tone: llm.available ? 'success' : 'warning' }, llm.available ? '模型可用' : '模型不可用'),
+                h(Badge, { tone: patch.applied === true ? 'success' : 'neutral' }, '发送补丁：' + (patch.message || '未知'))
+              ),
+              h('p', { className: 'epcp-cardDesc' }, '只读信息。切换 MCP 端口、同步/扫描频率与发送保护开关需要修改插件配置。'),
+              h(DescriptionList, {
+                items: [
+                  { label: 'MCP 端口', value: String(runtime.mcpPort || '—') },
+                  { label: '同步间隔', value: runtime.syncIntervalSec ? runtime.syncIntervalSec + ' 秒' : '—' },
+                  { label: '扫描间隔', value: runtime.scanIntervalSec ? runtime.scanIntervalSec + ' 秒' : '—' },
+                  { label: '每天任务条数', value: String(runtime.perDayTasks || '—') },
+                  { label: '自动追问', value: runtime.autoFollowup ? '开启 · 单会话每日 ≤' + (runtime.autoFollowupDailyLimit || 3) + ' 条' : '关闭' },
+                  { label: '自动发送冷却', value: runtime.autoFollowupCooldownMin ? runtime.autoFollowupCooldownMin + ' 分钟' : '—' },
+                  { label: '本地消息量', value: status ? String(status.msgCount) + ' 条' : '—' },
+                  { label: '最近同步', value: status && status.lastSyncAt ? fmtTime(status.lastSyncAt) : '从未同步' }
+                ]
+              })
+            ),
+            h('section', { className: 'epcp-card' },
+              h('div', { className: 'epcp-cardHead' },
+                h('h2', { className: 'epcp-cardTitle' }, '自动发送保护：敏感词'),
+                dirty ? h(Badge, { tone: 'warning' }, '未保存修改') : null
+              ),
+              h('p', { className: 'epcp-cardDesc' }, '正文命中任一敏感词时，自动追问会转人工确认；这一层保护不能关闭。'),
+              h('label', { className: 'epcp-field' },
+                h('span', { className: 'epcp-fieldLabel' }, '敏感词（用顿号、逗号或空格分隔）'),
+                h('textarea', {
+                  className: 'epcp-textarea',
+                  style: { minHeight: '96px' },
+                  value: words,
+                  disabled: !loaded,
+                  onChange: (event) => setWords(event.target.value),
+                  placeholder: '配置加载完成后可编辑'
+                })
+              ),
+              h('div', { className: 'epcp-actions' },
+                h(Button, {
+                  variant: 'primary',
+                  icon: 'save',
+                  loading: saveState.saving,
+                  busyText: '保存中',
+                  disabled: !loaded || !dirty,
+                  onClick: save
+                }, '保存敏感词'),
+                saveState.message
+                  ? h(InlineAlert, {
+                    tone: saveState.tone === 'success' ? 'success' : saveState.tone === 'error' ? 'error' : 'warning'
+                  }, saveState.message)
+                  : null
+              )
+            ),
+            h('section', { className: 'epcp-card' },
+              h('div', { className: 'epcp-cardHead' },
+                h('h2', { className: 'epcp-cardTitle' }, '固定追问模板'),
+                h(Badge, null, '只读')
+              ),
+              h('p', { className: 'epcp-cardDesc' }, '自动发送只能命中这些固定文案；修改模板需要在插件配置里调整。'),
+              h('div', { className: 'epcp-tableWrap' },
+                h('table', { className: 'epcp-table' },
+                  h('thead', null,
+                    h('tr', null,
+                      h('th', { scope: 'col' }, '模板'),
+                      h('th', { scope: 'col' }, '匹配词'),
+                      h('th', { scope: 'col' }, '正文')
+                    )
+                  ),
+                  h('tbody', null,
+                    ((config && config.templates) || []).map((template) => h('tr', { key: template.id },
+                      h('td', null, h('div', { className: 'epcp-strong' }, template.name), h('div', { className: 'epcp-mono epcp-meta' }, template.id)),
+                      h('td', { className: 'epcp-meta' }, (template.match || []).join('、')),
+                      h('td', { style: { whiteSpace: 'pre-wrap' } }, template.text)
+                    ))
+                  )
+                )
+              )
+            ),
+            h('section', { className: 'epcp-card' },
+              h('div', { className: 'epcp-cardHead' },
+                h('h2', { className: 'epcp-cardTitle' }, '项目映射'),
+                h(Badge, null, '只读')
+              ),
+              h('p', { className: 'epcp-cardDesc' }, '项目识别决定代码检索范围；这里只读展示，不含本机绝对路径。'),
+              h('div', { className: 'epcp-tableWrap' },
+                h('table', { className: 'epcp-table' },
+                  h('thead', null,
+                    h('tr', null,
+                      h('th', { scope: 'col', style: { width: '140px' } }, '项目'),
+                      h('th', { scope: 'col' }, '别名'),
+                      h('th', { scope: 'col' }, '关键词')
+                    )
+                  ),
+                  h('tbody', null,
+                    ((config && config.projects) || []).map((project) => h('tr', { key: project.id },
+                      h('td', null, h('div', { className: 'epcp-strong' }, project.name), h('div', { className: 'epcp-mono epcp-meta' }, project.id)),
+                      h('td', { className: 'epcp-meta' }, (project.aliases || []).join('、')),
+                      h('td', { className: 'epcp-mono' }, (project.keywords || []).join(' '))
+                    ))
+                  )
+                )
+              )
+            ),
+            h(InlineAlert, {
+              tone: 'info',
+              title: '配置修改方式'
+            }, 'MCP 端口、同步/扫描间隔、自动追问开关与每日上限需要编辑插件的 cordis.patch.yml，然后重启 Harness 会话生效。面板不提供直接改动这些安全参数的入口。')
+          )
+          : null
+      );
+    }
+
+    // ======================================================================
+    // 对话框：忽略整个会话 / 导出 / 忽略规则 / 固定模板追问 / 发送前检查 / 离开确认
+    // ======================================================================
+    function DismissDialog(props) {
+      const todo = props.dialog.todo;
+      const work = props.work;
+      const [days, setDays] = useState(7);
+      const [reason, setReason] = useState('已处理');
+      const [pending, setPending] = useState(false);
+      const cancelRef = useRef(null);
+
+      const confirm = async () => {
+        setPending(true);
+        const ok = await work.dismissTodo(todo, { days: days, reason: reason });
+        setPending(false);
+        if (ok) props.onClose();
+      };
+
+      return h(Modal, {
+        title: '忽略后续提醒',
+        description: '这个动作会抑制整个会话后续的待办生成。',
+        onClose: props.onClose,
+        initialFocusRef: cancelRef,
+        footer: [
+          h(Button, { key: 'cancel', buttonRef: cancelRef, onClick: props.onClose, disabled: pending }, '取消'),
+          h(Button, { key: 'confirm', variant: 'danger', loading: pending, busyText: '正在忽略…', onClick: confirm }, '确认忽略整个会话')
+        ]
+      },
+        h(DescriptionList, {
+          items: [
+            { label: '对象', value: todo.title || '（无标题）' },
+            { label: '范围', value: '整个会话「' + (todo.conversationTitle || todo.conversationId) + '」' }
+          ]
+        }),
+        h(InlineAlert, { tone: 'info' },
+          '有效期内，该会话的新消息不再生成待办；不会标记已读，也不会发送任何消息。已生成的这条待办会被标记为已忽略，可在「忽略规则」里恢复。'
+        ),
+        h('fieldset', { className: 'epcp-field', style: { border: 0, margin: 0, padding: 0 } },
+          h('legend', { className: 'epcp-fieldLabel' }, '有效期'),
+          h('div', { className: 'epcp-actions', style: { gap: '16px' } },
+            DISMISS_DAYS.map((option) => h('label', { key: option.value, className: 'epcp-check' },
+              h('input', {
+                type: 'radio',
+                name: 'epcp-dismiss-days',
+                checked: days === option.value,
+                onChange: () => setDays(option.value)
+              }),
+              option.label
+            ))
+          )
+        ),
+        days === 0
+          ? h(InlineAlert, { tone: 'warning' },
+            '选择「永久」后，该会话之后的提醒会一直不生成，除非你到「忽略规则」里撤销。默认建议使用 7 天。')
+          : null,
+        h('label', { className: 'epcp-field' },
+          h('span', { className: 'epcp-fieldLabel' }, '原因'),
+          h('select', {
+            className: 'epcp-select',
+            value: reason,
+            onChange: (event) => setReason(event.target.value)
+          }, DISMISS_REASONS.map((item) => h('option', { key: item, value: item }, item)))
+        )
+      );
+    }
+
+    function filterSummary(work) {
+      const filter = work.msgFilter;
+      const parts = [];
+      parts.push(filter.from + ' ~ ' + filter.to);
+      if (filter.type === '1') parts.push('私聊');
+      if (filter.type === '3') parts.push('群聊');
+      if (filter.project !== 'all') parts.push('项目：' + projectName((work.projects || []), filter.project));
+      if (filter.keyword.trim()) parts.push('关键词「' + filter.keyword.trim() + '」');
+      if (filter.onlyMine) parts.push('仅我参与');
+      if (filter.unreadOnly) parts.push('仅未读');
+      return parts.join(' · ');
+    }
+
+    function ExportDialog(props) {
+      const work = props.work;
+      const [format, setFormat] = useState('excel');
+      const [pending, setPending] = useState(false);
+      const [error, setError] = useState('');
+      const cancelRef = useRef(null);
+
+      const run = async () => {
+        setPending(true);
+        setError('');
+        const ok = await work.exportMessages(format);
+        setPending(false);
+        if (ok) props.onClose();
+        else setError('导出没有完成，请查看提示后重试。');
+      };
+
+      return h(Modal, {
+        title: '导出当前筛选结果',
+        description: '导出内容与左侧列表当前筛选完全一致。',
+        onClose: props.onClose,
+        initialFocusRef: cancelRef,
+        footer: [
+          h(Button, { key: 'cancel', buttonRef: cancelRef, onClick: props.onClose, disabled: pending }, '取消'),
+          h(Button, { key: 'go', variant: 'primary', icon: 'download', loading: pending, busyText: '导出中…', onClick: run }, '开始导出')
+        ]
+      },
+        h(DescriptionList, {
+          items: [
+            { label: '筛选条件', value: filterSummary(work) },
+            { label: '会话数量', value: '共 ' + work.cards.length + ' 个会话（与列表一致）' }
+          ]
+        }),
+        h('fieldset', { className: 'epcp-field', style: { border: 0, margin: 0, padding: 0 } },
+          h('legend', { className: 'epcp-fieldLabel' }, '导出格式'),
+          h('div', { className: 'epcp-actions', style: { gap: '16px' } },
+            [
+              { value: 'excel', label: 'Excel（写入数据目录）' },
+              { value: 'markdown', label: 'Markdown（下载）' },
+              { value: 'json', label: 'JSON（下载）' }
+            ].map((option) => h('label', { key: option.value, className: 'epcp-check' },
+              h('input', {
+                type: 'radio',
+                name: 'epcp-export-format',
+                checked: format === option.value,
+                onChange: () => setFormat(option.value)
+              }),
+              option.label
+            ))
+          )
+        ),
+        error ? h(InlineAlert, { tone: 'error', title: '导出失败' }, error) : null,
+        h('p', { className: 'epcp-meta' }, 'Excel 会写入数据目录并显示路径；Markdown / JSON 由浏览器下载，若被浏览器拦截会在此提示。')
+      );
+    }
+
+    function SuppressionsDialog(props) {
+      const [state, setState] = useState({ rows: [], loading: true, error: '', revoking: '' });
+      const guardRef = useRef(null);
+      if (!guardRef.current) guardRef.current = createLatestGuard();
+
+      const load = useCallback(async () => {
+        const accept = guardRef.current();
+        setState((prev) => Object.assign({}, prev, { loading: true, error: '' }));
+        try {
+          const rows = await call('listSuppressions');
+          if (!accept()) return;
+          setState({ rows: Array.isArray(rows) ? rows : [], loading: false, error: '', revoking: '' });
         } catch (error) {
-          setStatus({ bridge: { ok: false, error: error instanceof Error ? error.message : String(error) } });
+          if (accept()) setState((prev) => Object.assign({}, prev, { loading: false, error: errorText(error) }));
         }
       }, []);
 
       useEffect(() => {
-        call('getSettings').then(setConfig).catch(() => {});
-        loadStatus();
-        const timer = setInterval(loadStatus, 20000);
-        return () => clearInterval(timer);
-      }, [loadStatus]);
+        load();
+      }, [load]);
+
+      const revoke = async (row) => {
+        setState((prev) => Object.assign({}, prev, { revoking: row.id }));
+        try {
+          await call('deleteSuppression', { id: row.id });
+          props.notify({ tone: 'success', text: '已撤销忽略规则，后续消息会重新进入待办' });
+          await load();
+          props.refreshStatus();
+        } catch (error) {
+          setState((prev) => Object.assign({}, prev, { revoking: '', error: errorText(error) }));
+        }
+      };
+
+      return h(Modal, {
+        title: '忽略规则',
+        description: '这里列出所有生效中和已过期的抑制规则；撤销后对应会话会重新生成待办。',
+        size: 'wide',
+        onClose: props.onClose,
+        footer: [h(Button, { key: 'close', onClick: props.onClose }, '关闭')]
+      },
+        state.error ? h(InlineAlert, {
+          tone: 'error',
+          title: '规则加载失败',
+          actions: h(Button, { size: 'sm', icon: 'sync', onClick: load }, '重试')
+        }, state.error) : null,
+        state.loading && !state.rows.length ? h(Skeleton, { rows: 4, label: '正在读取忽略规则…' }) : null,
+        !state.loading && !state.error && !state.rows.length
+          ? h(EmptyState, { icon: 'shield', title: '没有忽略规则', description: '忽略待办时会自动生成规则。' })
+          : null,
+        state.rows.length
+          ? h('div', { className: 'epcp-tableWrap' },
+            h('table', { className: 'epcp-table' },
+              h('thead', null,
+                h('tr', null,
+                  h('th', { scope: 'col' }, '范围'),
+                  h('th', { scope: 'col' }, '对象'),
+                  h('th', { scope: 'col', style: { width: '120px' } }, '原因'),
+                  h('th', { scope: 'col', style: { width: '170px' } }, '到期'),
+                  h('th', { scope: 'col', style: { width: '80px' } }, '状态'),
+                  h('th', { className: 'is-ops', scope: 'col' }, '操作')
+                )
+              ),
+              h('tbody', null,
+                state.rows.map((row) => h('tr', { key: row.id },
+                  h('td', null, SCOPE_LABEL[row.scope] || row.scope),
+                  h('td', { className: 'epcp-mono' }, row.scopeValue || row.keywords || '—'),
+                  h('td', null, row.reason || '—'),
+                  h('td', null, row.expiresAt ? fmtTime(row.expiresAt) : '永久'),
+                  h('td', null, h(Badge, { tone: row.active ? 'warning' : 'neutral' }, row.active ? '生效中' : '已过期')),
+                  h('td', { className: 'is-ops' },
+                    h(Button, {
+                      size: 'sm',
+                      variant: 'ghost',
+                      icon: 'restore',
+                      loading: state.revoking === row.id,
+                      busyText: '撤销中',
+                      disabled: !row.active,
+                      onClick: () => revoke(row)
+                    }, '撤销')
+                  )
+                ))
+              )
+            )
+          )
+          : null
+      );
+    }
+
+    function pickTemplateByQuestion(templates, question) {
+      const text = String(question || '');
+      let best = null;
+      for (const template of templates || []) {
+        let score = 0;
+        for (const token of template.match || []) {
+          if (token && text.indexOf(token) >= 0) score += 1;
+        }
+        if (score > 0 && (!best || score > best.score)) best = { template: template, score: score };
+      }
+      return best ? best.template : (templates || [])[0] || null;
+    }
+
+    function FollowupDialog(props) {
+      const dialog = props.dialog;
+      const caseData = props.caseData;
+      const templates = (props.config && props.config.templates) || [];
+      const preset = pickTemplateByQuestion(templates, dialog.question);
+      const [templateId, setTemplateId] = useState(preset ? preset.id : '');
+      const [state, setState] = useState({ pending: false, result: null, error: '' });
+      const cancelRef = useRef(null);
+      const template = templates.find((entry) => entry.id === templateId) || templates[0] || null;
+
+      const run = async () => {
+        setState({ pending: true, result: null, error: '' });
+        const result = await caseData.followup({
+          conversationId: dialog.conversationId,
+          question: dialog.question,
+          templateId: template ? template.id : undefined
+        });
+        setState({ pending: false, result: result, error: '' });
+        if (result && result.ok) {
+          props.notify({ tone: 'success', text: '追问已发送到「' + dialog.conversationTitle + '」' });
+        }
+      };
+
+      const reasons = state.result && Array.isArray(state.result.reasons) ? state.result.reasons : [];
+
+      return h(Modal, {
+        title: '固定模板追问',
+        description: '只有命中固定模板并通过安全检查时才会自动发送；否则会给出原因交回人工。',
+        onClose: props.onClose,
+        initialFocusRef: cancelRef,
+        footer: [
+          h(Button, { key: 'back', buttonRef: cancelRef, onClick: props.onClose, disabled: state.pending }, state.result && state.result.ok ? '关闭' : '返回编辑'),
+          state.result && state.result.ok
+            ? null
+            : h(Button, {
+              key: 'send',
+              variant: 'primary',
+              icon: 'send',
+              loading: state.pending,
+              busyText: '正在发送…',
+              disabled: !template,
+              onClick: run
+            }, '确认发送追问')
+        ]
+      },
+        h(DescriptionList, {
+          items: [
+            { label: '目标会话', value: dialog.conversationTitle || '未知会话' },
+            { label: '为什么追问', value: excerpt(dialog.question || '（没有问题描述）', 120) }
+          ]
+        }),
+        templates.length
+          ? h('fieldset', { className: 'epcp-field', style: { border: 0, margin: 0, padding: 0 } },
+            h('legend', { className: 'epcp-fieldLabel' }, '选择模板'),
+            h('div', { className: 'epcp-list' },
+              templates.map((entry) => h('label', {
+                key: entry.id,
+                className: 'epcp-check',
+                style: { alignItems: 'flex-start', padding: '8px 10px', border: '1px solid ' + (entry.id === templateId ? 'var(--epcp-brand)' : 'var(--epcp-border)'), borderRadius: '6px' }
+              },
+                h('input', {
+                  type: 'radio',
+                  name: 'epcp-followup-template',
+                  checked: entry.id === templateId,
+                  onChange: () => setTemplateId(entry.id)
+                }),
+                h('span', null,
+                  h('span', { className: 'epcp-strong' }, entry.name),
+                  h('span', { className: 'epcp-meta', style: { display: 'block' } }, entry.text)
+                )
+              ))
+            )
+          )
+          : h(InlineAlert, { tone: 'warning', title: '没有可用的固定模板' }, '请先在插件配置里确认 followupTemplates。'),
+        template
+          ? h('div', { className: 'epcp-section' },
+            h('h3', { className: 'epcp-sectionTitle' }, '最终发送全文', h('span', { className: 'epcp-sectionSub' }, '末尾自动包含 AI 标注')),
+            h('div', { className: 'epcp-quote', style: { maxHeight: '200px', overflow: 'auto' } }, composePreview(template.text))
+          )
+          : null,
+        state.result && state.result.ok
+          ? h(InlineAlert, { tone: 'success', title: '追问已发送' },
+            'UID ' + (state.result.messageUId || '（客户端未回传）') + ' · ' + fmtTime(state.result.sentTime || Date.now()) + '。审计里可以回查。')
+          : null,
+        state.result && !state.result.ok
+          ? h(InlineAlert, { tone: 'warning', title: '未自动发送' },
+            h('div', null,
+              h('p', { style: { margin: '0 0 6px' } }, '跳过原因（未发出任何消息）：'),
+              h('ul', { style: { margin: 0, paddingLeft: '18px' } },
+                (reasons.length ? reasons : ['不满足自动发送条件']).map((reason, index) => h('li', { key: index }, reason))
+              )
+            ))
+          : null
+      );
+    }
+
+    function SendPreviewDialog(props) {
+      const snapshot = props.dialog.snapshot;
+      const caseData = props.caseData;
+      const [state, setState] = useState({ sending: false, error: '' });
+      const backRef = useRef(null);
+
+      const confirm = async () => {
+        setState({ sending: true, error: '' });
+        const result = await caseData.send(snapshot.draftId, snapshot.text);
+        if (result && result.ok) {
+          props.onClose();
+          return;
+        }
+        setState({
+          sending: false,
+          error: (result && result.error) || '发送失败，请稍后重试'
+        });
+      };
+
+      return h(Modal, {
+        title: '发送前检查',
+        description: '发送后会真实发出这条消息，请确认目标与最终全文。',
+        onClose: state.sending ? () => {} : props.onClose,
+        initialFocusRef: backRef,
+        footer: [
+          h(Button, { key: 'back', buttonRef: backRef, onClick: props.onClose, disabled: state.sending }, '返回编辑'),
+          h(Button, {
+            key: 'send',
+            variant: 'primary',
+            icon: 'send',
+            loading: state.sending,
+            busyText: '正在发送…',
+            onClick: confirm
+          }, '确认发送到「' + (snapshot.conversationTitle || '该会话') + '」')
+        ]
+      },
+        h(DescriptionList, {
+          items: [
+            { label: '目标会话', value: snapshot.conversationTitle || '未知会话' },
+            { label: '消息渠道', value: 'EpointMsg / 本机客户端' },
+            { label: '发送身份', value: '当前登录账号（人工确认）' }
+          ]
+        }),
+        h(InlineAlert, { tone: 'info' },
+          '正文末尾自动包含「—— 本消息由 AI 助手代发」；如果正文里已经有这句，不会再重复添加。'
+          + (snapshot.dirty ? ' 当前有未保存修改，发送前会先保存同一正文。' : '')
+        ),
+        snapshot.degraded
+          ? h(InlineAlert, { tone: 'warning', title: '这条草稿是规则兜底生成' }, '请逐条核对最终正文与证据后再发送。')
+          : null,
+        h('div', { className: 'epcp-section' },
+          h('h3', { className: 'epcp-sectionTitle' }, '最终发送全文', h('span', { className: 'epcp-sectionSub' }, '保留换行')),
+          h('div', {
+            className: 'epcp-quote',
+            style: { maxHeight: '320px', overflow: 'auto' },
+            'aria-label': '最终发送全文'
+          }, composePreview(snapshot.text))
+        ),
+        state.error ? h(InlineAlert, { tone: 'error', title: '发送失败' }, state.error) : null
+      );
+    }
+
+    function LeaveDialog(props) {
+      const cancelRef = useRef(null);
+      return h(Modal, {
+        title: '有未保存的内容',
+        description: '关闭面板会丢失当前未保存的修改。',
+        onClose: props.onClose,
+        initialFocusRef: cancelRef,
+        size: 'narrow',
+        footer: [
+          h(Button, { key: 'stay', buttonRef: cancelRef, onClick: props.onClose }, '继续编辑'),
+          h(Button, { key: 'leave', variant: 'danger', onClick: props.onLeave }, '放弃修改并返回对话')
+        ]
+      },
+        h(InlineAlert, { tone: 'warning', title: '尚未保存' },
+          '草稿、任务条目或设置里的修改还在当前页面。先保存，或确认放弃后再关闭。'
+        )
+      );
+    }
+
+    function DialogHost(props) {
+      const dialog = props.dialog;
+      if (!dialog) return null;
+      const close = props.onClose;
+      if (dialog.type === 'dismiss') {
+        return h(DismissDialog, { dialog: dialog, work: props.work, onClose: close });
+      }
+      if (dialog.type === 'export') {
+        return h(ExportDialog, { dialog: dialog, work: props.work, onClose: close });
+      }
+      if (dialog.type === 'suppressions') {
+        return h(SuppressionsDialog, { notify: props.notify, refreshStatus: props.refreshStatus, onClose: close });
+      }
+      if (dialog.type === 'followup') {
+        return h(FollowupDialog, { dialog: dialog, caseData: props.caseData, config: props.config, notify: props.notify, onClose: close });
+      }
+      if (dialog.type === 'sendPreview') {
+        return h(SendPreviewDialog, { dialog: dialog, caseData: props.caseData, onClose: close });
+      }
+      if (dialog.type === 'leave') {
+        return h(LeaveDialog, { onClose: close, onLeave: props.onLeave });
+      }
+      return null;
+    }
+
+    // ======================================================================
+    // 页面骨架：侧导航 / 顶栏 / 工作页
+    // ======================================================================
+    const NAV_ITEMS = [
+      { key: 'work', label: '工作', icon: 'work', desc: '待办与消息' },
+      { key: 'report', label: '任务清单', icon: 'report', desc: '我做过什么' },
+      { key: 'audit', label: '审计', icon: 'audit', desc: '操作留痕' },
+      { key: 'settings', label: '设置', icon: 'settings', desc: '配置与诊断' }
+    ];
+
+    function SideNav(props) {
+      const status = props.status || {};
+      const bridge = status.bridge || {};
+      const connected = Boolean(bridge.ok);
+      return h('nav', { className: 'epcp-sidenav', 'aria-label': '面板主导航' },
+        NAV_ITEMS.map((item) => h('button', {
+          key: item.key,
+          type: 'button',
+          className: 'epcp-navBtn',
+          title: item.label + ' · ' + item.desc,
+          'aria-current': props.nav === item.key ? 'page' : undefined,
+          onClick: () => props.onNavigate(item.key)
+        },
+          h(Icon, { name: item.icon, size: 18 }),
+          h('span', { className: 'epcp-navLabel' }, item.label),
+          item.key === 'work' && props.todoBadge ? h('span', { className: 'epcp-navCount' }, props.todoBadge) : null
+        )),
+        h('div', { className: 'epcp-navFoot' },
+          h('div', { className: 'epcp-navStatus' },
+            h('span', { className: 'epcp-dot ' + (connected ? 'is-on' : 'is-off') }),
+            h('span', { className: 'epcp-navText' }, connected ? '客户端已连接' : '客户端未连接')
+          ),
+          h('div', { className: 'epcp-navFootText' },
+            status.lastSyncAt ? '最近同步 ' + relTime(status.lastSyncAt) : '尚未同步'
+          )
+        )
+      );
+    }
+
+    function AppHeader(props) {
+      const status = props.status || {};
+      const bridge = status.bridge || {};
+      const connected = Boolean(bridge.ok);
+      return h('header', { className: 'epcp-header' },
+        h('div', { className: 'epcp-headerText' },
+          h('span', { className: 'epcp-headerTitle' }, '新点通讯'),
+          h('span', { className: 'epcp-headerSub' }, props.moduleTitle)
+        ),
+        h('div', { className: 'epcp-headerActions' },
+          h('span', {
+            className: 'epcp-connState',
+            title: connected ? '本机 EpointMsg 客户端可用' : (bridge.error || '客户端未连接，同步与发送不可用')
+          },
+            h('span', { className: 'epcp-dot ' + (connected ? 'is-on' : 'is-off') }),
+            connected ? '已连接' : '未连接'
+          ),
+          h(Button, {
+            icon: 'sync',
+            size: 'sm',
+            loading: props.syncing,
+            busyText: '同步中…',
+            onClick: props.onSync,
+            title: '从本机客户端拉取最近消息'
+          }, '同步'),
+          h(Button, { icon: 'external', size: 'sm', onClick: props.onClose, title: '返回对话（Esc 也可）' }, '返回对话')
+        )
+      );
+    }
+
+    function WorkPage(props) {
+      const app = props.app;
+      const work = props.work;
+      const caseData = props.caseData;
+      const caseId = props.caseId;
+      const workView = props.workView;
+      const setWorkView = props.setWorkView;
+      const [visitedViews, setVisitedViews] = useState({ todos: true });
 
       useEffect(() => {
+        setVisitedViews((prev) => (prev[workView] ? prev : Object.assign({}, prev, { [workView]: true })));
+      }, [workView]);
+
+      const currentCase = caseId ? (app.cases || []).find((entry) => entry.id === caseId) : null;
+      const caseTitle = (caseData && caseData.item && caseData.item.title) || (currentCase && currentCase.title) || '办理中';
+      const caseCount = (app.cases || []).length;
+
+      return h('div', { className: 'epcp-content' },
+        h('div', { className: 'epcp-workBar' },
+          caseId
+            ? h('div', { className: 'epcp-row', style: { flex: 1, minWidth: 0 } },
+              h(Button, { size: 'sm', icon: 'left', onClick: app.closeCase }, '返回办理队列'),
+              h('div', { className: 'epcp-workBarText' },
+                h('span', { className: 'epcp-workBarTitle' }, caseTitle),
+                h('span', { className: 'epcp-meta' }, '原消息与证据只读，草稿可编辑；发送必须人工确认')
+              )
+            )
+            : h('div', { className: 'epcp-row', style: { flex: 1, minWidth: 0 } },
+              h(Segmented, {
+                label: '工作视图',
+                value: workView,
+                options: [
+                  { value: 'todos', label: '待办', count: work.todos.length || 0 },
+                  { value: 'messages', label: '消息', count: work.cards.length || 0 },
+                  { value: 'cases', label: '办理', count: caseCount }
+                ],
+                onChange: setWorkView
+              }),
+              h('span', { className: 'epcp-grow' }),
+              h('span', { className: 'epcp-meta' },
+                workView === 'todos'
+                  ? '选中待办查看详情；双击或「开始办理」进入办理工作区'
+                  : workView === 'messages'
+                    ? '选中会话查看时间线；双击或「开始办理」进入办理工作区'
+                    : '选择一条办理记录，查看原文、证据与草稿'
+              )
+            )
+        ),
+        h('div', { className: 'epcp-content' },
+          h('div', { className: 'epcp-contentPane', style: workView === 'todos' ? undefined : { display: 'none' } },
+            visitedViews.todos ? h(WorkTodos, { app: app, data: work, visible: workView === 'todos' }) : null
+          ),
+          h('div', { className: 'epcp-contentPane', style: workView === 'messages' ? undefined : { display: 'none' } },
+            visitedViews.messages ? h(WorkMessages, { app: app, data: work, visible: workView === 'messages' }) : null
+          ),
+          h('div', { className: 'epcp-contentPane', style: workView === 'cases' ? undefined : { display: 'none' } },
+            visitedViews.cases
+              ? h('div', { className: 'epcp-split' },
+                h(CaseQueue, { app: app }),
+                h(CaseWorkspace, { app: app, data: caseData })
+              )
+              : null
+          )
+        )
+      );
+    }
+
+    // ======================================================================
+    // 面板控制器
+    // ======================================================================
+    function Panel() {
+      const pageRef = useRef(null);
+      const width = useElementWidth(pageRef);
+      const wClass = widthClass(width);
+
+      const [nav, setNav] = useState('work');
+      const [workView, setWorkView] = useState('todos');
+      const [caseId, setCaseId] = useState('');
+      const [status, setStatus] = useState(null);
+      const [config, setConfig] = useState(null);
+      const [cases, setCases] = useState([]);
+      const [dialog, setDialog] = useState(null);
+      const [toast, setToast] = useState(null);
+      const [syncing, setSyncing] = useState(false);
+      const [visited, setVisited] = useState({ work: true });
+
+      const dirtyRef = useRef(new Set());
+      const dialogRef = useLatestRef(dialog);
+      const caseIdRef = useLatestRef(caseId);
+      const sendPreviewRef = useRef(null);
+
+      const notify = useCallback((next) => {
+        setToast(Object.assign({ tone: 'info' }, next, { id: Date.now() + Math.random() }));
+      }, []);
+
+      const refreshStatus = useCallback(async () => {
+        try {
+          const data = await call('status');
+          setStatus(data);
+        } catch (error) {
+          setStatus((prev) => prev || { bridge: { ok: false, error: errorText(error) } });
+        }
+      }, []);
+
+      const refreshCases = useCallback(async () => {
+        try {
+          const list = await call('listCases');
+          setCases(Array.isArray(list) ? list : []);
+        } catch {
+          /* 办理队列加载失败不影响主流程，进入具体 Case 时还有一次 getCase */
+        }
+      }, []);
+
+      // 可变的 app 上下文：子组件通过它调用面板动作；每次渲染刷新字段
+      const appRef = useRef(null);
+      if (!appRef.current) appRef.current = {};
+      const app = appRef.current;
+      app.projects = (config && config.projects) || [];
+      app.config = config;
+      app.status = status;
+      app.cases = cases;
+      app.caseId = caseId;
+      app.widthClass = wClass;
+      app.notify = notify;
+      app.refreshStatus = refreshStatus;
+      app.refreshCases = refreshCases;
+      app.openDialog = (next) => setDialog(next);
+      app.closeDialog = () => setDialog(null);
+      app.setDirty = (key, value) => {
+        if (value) dirtyRef.current.add(key);
+        else dirtyRef.current.delete(key);
+      };
+
+      const work = useWorkData({
+        app: app,
+        activeView: nav === 'work' && workView !== 'cases' ? workView : null
+      });
+      app.dataRefreshKey = work.refreshKey;
+      app.bumpRefresh = work.bumpRefresh;
+
+      const openCase = (id) => {
+        setCaseId(id);
+        setNav('work');
+        setWorkView('cases');
+        setVisited((prev) => (prev.work ? prev : Object.assign({}, prev, { work: true })));
+      };
+      app.openCase = openCase;
+      app.closeCase = () => setCaseId('');
+      app.showConversation = (conversationId) => {
+        setCaseId('');
+        setNav('work');
+        setWorkView('messages');
+        work.setSelectedConversationId(conversationId);
+      };
+
+      const createCaseAndOpen = async (args) => {
+        try {
+          const item = await call('createCase', args);
+          if (!item) throw new Error('没有返回办理记录');
+          openCase(item.id);
+          await refreshCases();
+          work.bumpRefresh();
+          notify({ tone: 'success', text: '已创建办理记录，正在打开办理工作区' });
+          return item;
+        } catch (error) {
+          notify({ tone: 'error', text: '创建办理失败：' + errorText(error) });
+          return null;
+        }
+      };
+      app.startCaseFromTodo = (todo) => createCaseAndOpen({ todoId: todo.id });
+      app.startCaseFromConversation = (card) => createCaseAndOpen({ conversationId: card.conversationId });
+
+      const caseData = useCaseData({ app: app, caseId: caseId });
+
+      app.openSendPreview = () => {
+        const snapshot = caseData.prepareSend();
+        if (!snapshot) {
+          notify({ tone: 'warning', text: '当前草稿已发送或没有可发送的内容；如需补发请先「重新生成」' });
+          return;
+        }
+        setDialog({ type: 'sendPreview', snapshot: snapshot });
+      };
+      app.openFollowup = () => {
+        const data = caseData.prepareFollowup();
+        if (!data) return;
+        setDialog({
+          type: 'followup',
+          conversationId: data.conversationId,
+          conversationTitle: data.conversationTitle,
+          question: data.question,
+          caseId: data.caseId
+        });
+      };
+      sendPreviewRef.current = app.openSendPreview;
+
+      const requestClose = useCallback(() => {
+        if (dirtyRef.current.size) setDialog({ type: 'leave' });
+        else closePanel();
+      }, []);
+
+      const syncNow = async () => {
+        setSyncing(true);
+        try {
+          const result = await call('sync', { force: true });
+          notify({
+            tone: result && result.skipped ? 'warning' : 'success',
+            text: result && result.skipped
+              ? '已有一轮同步在进行'
+              : '同步完成，新增 ' + Number((result && result.added) || 0) + ' 条消息'
+          });
+          await refreshStatus();
+          work.bumpRefresh();
+        } catch (error) {
+          notify({ tone: 'error', text: '同步失败：' + errorText(error) });
+        } finally {
+          setSyncing(false);
+        }
+      };
+
+      useEffect(() => {
+        let alive = true;
+        call('getSettings')
+          .then((data) => {
+            if (alive) setConfig(data);
+          })
+          .catch((error) => {
+            if (alive) notify({ tone: 'error', text: '配置加载失败：' + errorText(error) });
+          });
+        refreshStatus();
+        refreshCases();
+        const timer = setInterval(refreshStatus, 20000);
+        return () => {
+          alive = false;
+          clearInterval(timer);
+        };
+      }, [refreshStatus, refreshCases, notify]);
+
+      useEffect(() => {
+        setVisited((prev) => (prev[nav] ? prev : Object.assign({}, prev, { [nav]: true })));
+      }, [nav]);
+
+      useEffect(() => {
+        if (!toast) return undefined;
+        const timer = setTimeout(() => setToast(null), toast.tone === 'error' ? 10000 : 6000);
+        return () => clearTimeout(timer);
+      }, [toast]);
+
+      // Esc 只关最上层浮层；面板级快捷键不覆盖输入框
+      useEffect(() => {
         const onKey = (event) => {
-          if (event.key === 'Escape') closePanel();
+          if (event.key === 'Escape') {
+            if (dialogRef.current) return;
+            if (dirtyRef.current.size) {
+              setDialog({ type: 'leave' });
+              return;
+            }
+            closePanel();
+            return;
+          }
+          if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+            if (dialogRef.current || !caseIdRef.current) return;
+            event.preventDefault();
+            if (sendPreviewRef.current) sendPreviewRef.current();
+          }
         };
         document.addEventListener('keydown', onKey);
         return () => document.removeEventListener('keydown', onKey);
       }, []);
 
-      const syncNow = async () => {
-        setBusy(true);
-        setToast('正在同步…');
-        try {
-          const result = await call('sync', { force: true });
-          setToast(result && result.skipped ? '已有同步在进行' : `同步完成，新增 ${(result && result.added) || 0} 条`);
-          await loadStatus();
-        } catch (error) {
-          setToast(`同步失败：${error instanceof Error ? error.message : String(error)}`);
-        } finally {
-          setBusy(false);
-        }
+      // 页面刷新/关闭时提示未保存内容
+      useEffect(() => {
+        const beforeUnload = (event) => {
+          if (!dirtyRef.current.size) return;
+          event.preventDefault();
+          event.returnValue = '';
+          return '';
+        };
+        window.addEventListener('beforeunload', beforeUnload);
+        return () => window.removeEventListener('beforeunload', beforeUnload);
+      }, []);
+
+      const leaveNow = () => {
+        setDialog(null);
+        closePanel();
       };
 
-      const createCaseFromConversation = async (card) => {
-        try {
-          const item = await call('createCase', { conversationId: card.conversationId });
-          setCaseItem(item);
-          setTab('case');
-        } catch (error) {
-          setToast(error instanceof Error ? error.message : String(error));
-        }
+      const todoBadge = (work.todoFilter.status === 'open' && work.todosAll.length) || 0;
+      const moduleTitles = {
+        work: caseId || workView === 'cases' ? '办理工作台 · 原消息 / 证据 / 草稿' : workView === 'todos' ? '工作 · 待办队列' : '工作 · 消息',
+        report: '任务清单 · 工时材料',
+        audit: '审计 · 操作留痕',
+        settings: '设置 · 配置与诊断'
       };
 
-      const createCaseFromTodo = async (todo) => {
-        try {
-          const item = await call('createCase', { todoId: todo.id });
-          setCaseItem(item);
-          setTab('case');
-        } catch (error) {
-          setToast(error instanceof Error ? error.message : String(error));
-        }
-      };
-
-      const bridgeOk = Boolean(status && status.bridge && status.bridge.ok);
-      const patch = status && status.patch ? status.patch : null;
-
-      return h('div', { className: 'epcp-page' },
-        h('style', null, styles),
-        h('div', { className: 'epcp-pageInner' },
-          h('div', { className: 'epcp-head' },
-            h('div', null,
-              h('h2', { className: 'epcp-title' }, '新点通讯面板'),
-              h('div', { className: 'epcp-sub' }, '聊天整理 · 待办 · 一键办理')
-            ),
-            h('span', { className: 'epcp-spacer', style: { flex: 1 } }),
-            h('span', { className: 'epcp-meta' },
-              h('span', { className: `epcp-dot ${bridgeOk ? 'epcp-dot-on' : 'epcp-dot-off'}` }),
-              bridgeOk ? '客户端已连接' : '客户端未连接'
-            ),
-            h(Btn, { onClick: syncNow, disabled: busy }, busy ? '同步中…' : '立即同步'),
-            h(Btn, { onClick: loadStatus }, '刷新'),
-            h(Btn, { onClick: closePanel }, '返回对话')
-          ),
-          h('div', { className: 'epcp-tabs' },
-            TABS.map((item) => h('button', {
-              key: item.key,
-              type: 'button',
-              className: 'epcp-tab',
-              'data-active': tab === item.key ? 'true' : 'false',
-              onClick: () => setTab(item.key)
-            }, item.label))
-          ),
-          h('div', { className: 'epcp-body' },
-            tab === 'digest' ? h(DigestTab, {
-              config,
-              onTab: setTab,
-              onReportGenerated: setReport,
-              onCreateCase: createCaseFromConversation
-            }) : null,
-            tab === 'todos' ? h(TodosTab, { config, onCreateCaseFromTodo: createCaseFromTodo }) : null,
-            tab === 'report' ? h(ReportTab, { config, report }) : null,
-            tab === 'case' ? h(CaseTab, { config, caseItem }) : null,
-            tab === 'audit' ? h(AuditTab, null) : null,
-            tab === 'settings' ? h(SettingsTab, { config }) : null
-          ),
-          h('div', { className: 'epcp-status' },
-            h('span', null, h('span', { className: `epcp-dot ${bridgeOk ? 'epcp-dot-on' : 'epcp-dot-off'}` }), bridgeOk ? '客户端已连接' : (status && status.bridge && status.bridge.error) || '客户端未连接'),
-            h('span', null, `消息 ${status ? status.msgCount : '—'} 条`),
-            h('span', null, `最近同步 ${status && status.lastSyncAt ? fmtTime(status.lastSyncAt) : '从未'}`),
-            h('span', null, `发送补丁 ${patch && patch.message ? patch.message : '未知'}`),
-            h('span', null, `模型 ${status && status.llm && status.llm.available ? '可用' : '不可用'}`),
-            toast ? h('span', { className: 'epcp-meta' }, toast) : null
+      return h('div', { className: 'epcp-page ' + wClass, ref: pageRef },
+        h('style', null, CSS),
+        h('div', { className: 'epcp-shell' },
+          h(SideNav, {
+            nav: nav,
+            status: status,
+            todoBadge: todoBadge,
+            onNavigate: (key) => setNav(key)
+          }),
+          h('div', { className: 'epcp-main' },
+            h(AppHeader, {
+              status: status,
+              syncing: syncing,
+              moduleTitle: moduleTitles[nav] || '',
+              onSync: syncNow,
+              onClose: requestClose
+            }),
+            h('div', { className: 'epcp-content' },
+              h('div', { className: 'epcp-contentPane', style: nav === 'work' ? undefined : { display: 'none' } },
+                visited.work
+                  ? h(WorkPage, {
+                    app: app,
+                    work: work,
+                    caseData: caseData,
+                    caseId: caseId,
+                    workView: workView,
+                    setWorkView: setWorkView
+                  })
+                  : null
+              ),
+              h('div', { className: 'epcp-contentPane', style: nav === 'report' ? undefined : { display: 'none' } },
+                visited.report ? h(ReportPage, { app: app }) : null
+              ),
+              h('div', { className: 'epcp-contentPane', style: nav === 'audit' ? undefined : { display: 'none' } },
+                visited.audit ? h(AuditPage, null) : null
+              ),
+              h('div', { className: 'epcp-contentPane', style: nav === 'settings' ? undefined : { display: 'none' } },
+                visited.settings ? h(SettingsPage, { app: app }) : null
+              )
+            )
           )
-        )
+        ),
+        h(DialogHost, {
+          dialog: dialog,
+          work: work,
+          caseData: caseData,
+          config: config,
+          notify: notify,
+          refreshStatus: refreshStatus,
+          onClose: () => setDialog(null),
+          onLeave: leaveNow
+        }),
+        h(Toast, { toast: toast, onDismiss: () => setToast(null) })
       );
     }
 
-    // ---------- 侧边栏「更多」菜单入口 ----------
-    function PanellistEntry() {
-      const icon = h('svg', { className: 'epcp-menuIcon', viewBox: '0 0 36 36', 'aria-hidden': true },
+    // ======================================================================
+    // 入口：侧边栏「更多」菜单 + 对话标题左侧
+    // ======================================================================
+    const ENTRY_CSS = `
+.epcp-entry{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;font-size:12px;font-family:inherit}
+.epcp-entry:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
+.epcp-entryGlyph{width:16px;height:16px;display:block}
+.epcp-menuRow{display:flex;align-items:center;gap:8px;width:100%;height:32px;padding:0 10px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary);cursor:pointer;font-size:13px;font-family:inherit;text-align:left}
+.epcp-menuRow:hover{background:var(--dsw-alias-bg-layer-2)}
+.epcp-menuIcon{width:16px;height:16px;flex:0 0 auto;opacity:.85}
+`;
+
+    /** 入口组件不在面板作用域内，单独把样式挂到 head 上（只挂一次）。 */
+    function useEntryStyles() {
+      useEffect(() => {
+        const id = 'epcp-entry-style';
+        if (document.getElementById(id)) return;
+        const style = document.createElement('style');
+        style.id = id;
+        style.textContent = ENTRY_CSS;
+        document.head.appendChild(style);
+      }, []);
+    }
+
+    function ChatGlyph(props) {
+      return h('svg', {
+        className: props.className || 'epcp-entryGlyph',
+        viewBox: '0 0 36 36',
+        'aria-hidden': 'true',
+        focusable: 'false'
+      },
         h('path', {
           d: 'M9.5 7.5h17a3.5 3.5 0 0 1 3.5 3.5v10a3.5 3.5 0 0 1-3.5 3.5H15l-5 4.2v-4.2h-.5A3.5 3.5 0 0 1 6 21V11a3.5 3.5 0 0 1 3.5-3.5Z',
           fill: 'currentColor',
           opacity: 0.9
         }),
-        h('path', { d: 'M11.5 13.2h13', stroke: 'var(--dsw-alias-bg-base)', strokeWidth: 1.8, strokeLinecap: 'round' })
+        h('path', {
+          d: 'M11.5 13.2h13',
+          stroke: 'var(--dsw-alias-bg-base)',
+          strokeWidth: 1.8,
+          strokeLinecap: 'round'
+        })
       );
+    }
+
+    function PanellistEntry() {
+      useEntryStyles();
       return h('button', {
         type: 'button',
         className: 'epcp-menuRow',
         title: '打开新点通讯面板',
         onClick: openPanel
-      }, icon, h('span', null, '通讯面板'));
+      }, h(ChatGlyph, { className: 'epcp-menuIcon' }), h('span', null, '通讯面板'));
     }
 
-    // ---------- 左上角入口 ----------
     function HeaderEntry() {
+      useEntryStyles();
       return h('button', {
         type: 'button',
-        className: 'epcp-nav',
+        className: 'epcp-entry',
         title: '打开新点通讯面板',
         'aria-label': '打开新点通讯面板',
         onClick: openPanel
       },
-        h('svg', { className: 'epcp-glyph', viewBox: '0 0 36 36', 'aria-hidden': true },
-          h('path', {
-            d: 'M9.5 7.5h17a3.5 3.5 0 0 1 3.5 3.5v10a3.5 3.5 0 0 1-3.5 3.5H15l-5 4.2v-4.2h-.5A3.5 3.5 0 0 1 6 21V11a3.5 3.5 0 0 1 3.5-3.5Z',
-            fill: 'currentColor',
-            opacity: 0.9
-          }),
-          h('path', { d: 'M11.5 13.2h13', stroke: 'var(--dsw-alias-bg-base)', strokeWidth: 1.8, strokeLinecap: 'round' })
-        ),
+        h(ChatGlyph, { className: 'epcp-entryGlyph' }),
         h('span', null, '通讯')
       );
     }
@@ -1073,7 +4040,7 @@ window.__ModuleLoader__.load({
       inject: ['slots'],
       apply(ctx) {
         resolveLayout(ctx);
-        // 主面板：点入口后整页显示（不再以浮层盖住当前界面）
+        // 主面板：点入口后整页显示（不替换 DSH 侧栏与主题）
         ctx.slots.inject('main', () =>
           ctx.slots.register({ name: 'main', key: PANEL_ID }, Panel)
         );
