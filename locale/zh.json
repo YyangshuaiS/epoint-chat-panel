@@ -1,0 +1,54 @@
+{
+  "meta": {
+    "title": "新点通讯面板",
+    "description": "整理即时通讯聊天记录、生成工时任务清单与待办，一键办理并把答复发回会话。面板入口在左侧栏底部的通讯图标，点击打开全屏面板；待办扫描、自动追问都由本插件在后台完成。"
+  },
+  "panel": {
+    "title": "新点通讯面板",
+    "subtitle": "聊天整理 · 待办 · 一键办理",
+    "close": "关闭",
+    "refresh": "刷新",
+    "loading": "加载中…",
+    "empty": "暂无数据",
+    "error": "出错了"
+  },
+  "tabs": {
+    "digest": "消息整理",
+    "todos": "待办",
+    "report": "任务清单",
+    "case": "办理工作台",
+    "audit": "审计",
+    "settings": "设置"
+  },
+  "status": {
+    "bridge": "客户端连接",
+    "bridgeOnline": "已连接",
+    "bridgeOffline": "未连接（只读本地库）",
+    "lastSync": "最近同步",
+    "msgCount": "消息总数",
+    "patchState": "发送补丁",
+    "patchApplied": "已打补丁",
+    "patchMissing": "未打补丁",
+    "never": "从未"
+  },
+  "actions": {
+    "sync": "立即同步",
+    "scan": "扫描待办",
+    "generateReport": "生成任务",
+    "export": "导出",
+    "dismiss": "忽略",
+    "restore": "恢复",
+    "handle": "去办理",
+    "send": "发送",
+    "toFollowup": "改为追问",
+    "regenerate": "重新生成",
+    "save": "保存",
+    "cancel": "取消"
+  },
+  "range": {
+    "today": "今天",
+    "3d": "近 3 天",
+    "7d": "近 7 天",
+    "custom": "自定义"
+  }
+}

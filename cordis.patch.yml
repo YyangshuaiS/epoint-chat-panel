@@ -1,0 +1,11 @@
+- insert:
+    - id: epoint-chat-panel
+      name: '@local/epoint-chat-panel'
+      config:
+        mcpPort: 9527
+        syncIntervalSec: 60
+        scanIntervalSec: 300
+        autoFollowup: true
+        autoFollowupDailyLimit: 3
+        perDayTasks: 5
+        keepWeekend: false

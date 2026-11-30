@@ -1,0 +1,236 @@
+/**
+ * 发送通道（需求文档 6.7 / 11）。
+ *
+ * - 人工发送：草稿经用户确认后调用；
+ * - 自动追问：仅「命中固定模板 + 频率未超限 + 无敏感词」时由后台调用；
+ * - 统一做幂等（idempotencyKey）、限流、审计。
+ */
+import { randomUUID, createHash } from 'node:crypto';
+import { decideAutoSend, composeBody, pickTemplate } from './templates.js';
+
+export class Sender {
+  constructor({ bridge, store, config, logger, caseRunner }) {
+    this.bridge = bridge;
+    this.store = store;
+    this.config = config;
+    this.logger = logger;
+    this.caseRunner = caseRunner;
+  }
+
+  /** 客户端是否可用（发送前探测）。 */
+  async available() {
+    const ping = await this.bridge.ping();
+    return ping;
+  }
+
+  /** 人工发送草稿。 */
+  async sendDraft(draftId, { confirm = false } = {}) {
+    if (!confirm) throw new Error('发送需要人工确认');
+    const draft = this.caseRunner.getDraft(draftId);
+    if (!draft) throw new Error('草稿不存在');
+    const item = this.caseRunner.get(draft.caseId);
+    const conversationId = item && item.context ? item.context.conversationId : '';
+    const conversation = conversationId
+      ? this.store.get('SELECT * FROM conversations WHERE id = ?', conversationId)
+      : null;
+    if (!conversation) throw new Error('未找到目标会话，无法发送');
+
+    const text = composeBody(draft.content, { markAi: true });
+    const result = await this.deliver({
+      conversationType: conversation.conversation_type,
+      targetId: conversation.target_id,
+      text,
+      kind: 'manual',
+      refId: draftId,
+      conversationId
+    });
+    if (result.ok) this.caseRunner.markDraftSent(draftId, result.messageUId || '');
+    return result;
+  }
+
+  /**
+   * 低风险自动追问：所有条件满足才发送，否则返回拒绝原因。
+   */
+  async autoFollowup({ conversationId, question, templateId } = {}) {
+    const conversation = this.store.get('SELECT * FROM conversations WHERE id = ?', conversationId);
+    if (!conversation) return { ok: false, skipped: true, reasons: ['会话不存在'] };
+    const templates = this.config.followupTemplates || [];
+    const template = templateId
+      ? templates.find((entry) => entry.id === templateId) || null
+      : pickTemplate(templates, question);
+    const state = this.autoState(conversation.id);
+    const decision = decideAutoSend({
+      conversation: {
+        conversationType: conversation.conversation_type,
+        targetId: conversation.target_id,
+        title: conversation.title
+      },
+      template,
+      config: this.config,
+      sensitiveWords: this.config.sensitiveWords || [],
+      state
+    });
+    if (!decision.allowed) {
+      this.audit('send.auto.skipped', conversation.id, { template: template ? template.id : '', reasons: decision.reasons }, 'skip');
+      return { ok: false, skipped: true, reasons: decision.reasons, template: template ? template.id : '' };
+    }
+    const result = await this.deliver({
+      conversationType: conversation.conversation_type,
+      targetId: conversation.target_id,
+      text: composeBody(template.text, { markAi: true }),
+      kind: 'auto',
+      refId: template.id,
+      conversationId: conversation.id
+    });
+    if (result.ok) this.markAutoSent(conversation.id);
+    return { ...result, template: template.id };
+  }
+
+  /** 实际投递（幂等 + 限流 + 审计）。 */
+  async deliver({ conversationType, targetId, text, kind, refId, conversationId }) {
+    const body = String(text || '').trim();
+    if (!body) return { ok: false, code: 'EMPTY', message: '正文为空' };
+    const hash = createHash('sha1').update(`${conversationType}_${targetId}_${body}`).digest('hex').slice(0, 16);
+    const idempotencyKey = `${conversationId || `${conversationType}_${targetId}`}_${hash}`;
+
+    // 60 秒内相同内容视为重复
+    const duplicated = this.store.get(
+      "SELECT * FROM audit WHERE action = 'send.ok' AND target = ? AND created_at > ? ORDER BY created_at DESC LIMIT 1",
+      idempotencyKey,
+      Date.now() - 60 * 1000
+    );
+    if (duplicated) {
+      const payload = safeJson(duplicated.payload) || {};
+      return { ok: true, duplicate: true, messageUId: payload.messageUId || '', messageId: payload.messageId || 0 };
+    }
+
+    // 人工路径：单会话 5 分钟内 ≤3 条；自动路径另有每日上限（在 autoFollowup 里判）
+    const recent = this.store.get(
+      `SELECT COUNT(*) AS n FROM audit WHERE action IN ('send.ok','send.fail') AND result = 'ok'
+       AND json_extract(payload, '$.conversationId') = ? AND created_at > ?`,
+      conversationId || '',
+      Date.now() - 5 * 60 * 1000
+    );
+    if (recent && Number(recent.n) >= 3) {
+      this.audit('send.rate_limited', idempotencyKey, { kind, conversationId }, 'skip');
+      return { ok: false, code: 'RATE_LIMITED', message: '同一会话 5 分钟内发送已达 3 条' };
+    }
+
+    try {
+      const response = await this.bridge.sendMessage({
+        conversationType: Number(conversationType),
+        targetId: String(targetId),
+        text: body,
+        markAi: true,
+        idempotencyKey
+      });
+      if (response && response.ok === false) {
+        this.audit('send.fail', idempotencyKey, { kind, conversationId, code: response.code, message: response.message }, 'fail');
+        return { ok: false, code: response.code || 'SEND_FAILED', message: response.message || '发送失败' };
+      }
+      this.audit('send.ok', idempotencyKey, {
+        kind,
+        conversationId,
+        messageUId: response && response.messageUId,
+        messageId: response && response.messageId,
+        template: kind === 'auto' ? refId : undefined
+      }, 'ok');
+      return {
+        ok: true,
+        messageUId: (response && response.messageUId) || '',
+        messageId: (response && response.messageId) || 0,
+        sentTime: (response && response.sentTime) || Date.now()
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.audit('send.fail', idempotencyKey, { kind, conversationId, message }, 'fail');
+      return { ok: false, code: 'SEND_FAILED', message };
+    }
+  }
+
+  /** 自动发送频次状态。 */
+  autoState(conversationId) {
+    const dayStart = new Date();
+    dayStart.setHours(0, 0, 0, 0);
+    const today = this.store.get(
+      `SELECT COUNT(*) AS n FROM audit WHERE action = 'send.ok' AND result = 'ok'
+       AND json_extract(payload, '$.kind') = 'auto' AND json_extract(payload, '$.conversationId') = ?
+       AND created_at >= ?`,
+      conversationId,
+      dayStart.getTime()
+    );
+    const last = this.store.get(
+      `SELECT created_at FROM audit WHERE action = 'send.ok' AND result = 'ok'
+       AND json_extract(payload, '$.kind') = 'auto' AND json_extract(payload, '$.conversationId') = ?
+       ORDER BY created_at DESC LIMIT 1`,
+      conversationId
+    );
+    const mine = this.store.get("SELECT value FROM settings WHERE key = 'myUserId'");
+    return {
+      autoSentToday: Number((today && today.n) || 0),
+      lastAutoSentAt: last ? Number(last.created_at) : 0,
+      myUserId: mine ? mine.value : ''
+    };
+  }
+
+  markAutoSent(conversationId) {
+    this.store.run(
+      'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      `autoSentAt:${conversationId}`,
+      String(Date.now())
+    );
+  }
+
+  audit(action, target, payload, result) {
+    this.store.run(
+      'INSERT INTO audit (id, action, target, payload, result, operator, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      randomUUID(),
+      action,
+      target,
+      JSON.stringify(payload || {}),
+      result,
+      'system',
+      Date.now()
+    );
+  }
+
+  /** 审计查询。 */
+  listAudit({ from, to, action, limit = 200 } = {}) {
+    const params = [];
+    const where = [];
+    if (from) {
+      where.push('created_at >= ?');
+      params.push(Number(from));
+    }
+    if (to) {
+      where.push('created_at <= ?');
+      params.push(Number(to));
+    }
+    if (action) {
+      where.push('action LIKE ?');
+      params.push(`%${action}%`);
+    }
+    params.push(Math.min(Number(limit) || 200, 1000));
+    const rows = this.store.all(
+      `SELECT * FROM audit ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC LIMIT ?`,
+      ...params
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      action: row.action,
+      target: row.target,
+      payload: safeJson(row.payload),
+      result: row.result,
+      operator: row.operator,
+      createdAt: row.created_at
+    }));
+  }
+}
+
+function safeJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}

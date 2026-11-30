@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" role="img" aria-label="Epoint chat panel">
+  <defs>
+    <linearGradient id="epcpBubble" x1="6" y1="7" x2="30" y2="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3d7fd9"/>
+      <stop offset="1" stop-color="#2559a8"/>
+    </linearGradient>
+  </defs>
+  <path d="M9.5 7.5h17a3.5 3.5 0 0 1 3.5 3.5v10a3.5 3.5 0 0 1-3.5 3.5H15l-5 4.2v-4.2h-.5A3.5 3.5 0 0 1 6 21V11a3.5 3.5 0 0 1 3.5-3.5Z" fill="url(#epcpBubble)"/>
+  <path d="M11.5 13.2h13" stroke="#eaf2ff" stroke-width="1.8" stroke-linecap="round"/>
+  <path d="M11.5 17.6h8.4" stroke="#b9d2f7" stroke-width="1.8" stroke-linecap="round"/>
+  <path d="M27.6 4.2l.85 2.05 2.05.85-2.05.85-.85 2.05-.85-2.05-2.05-.85 2.05-.85Z" fill="#f5b13d"/>
+</svg>

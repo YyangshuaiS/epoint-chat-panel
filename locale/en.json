@@ -1,0 +1,54 @@
+{
+  "meta": {
+    "title": "Epoint Chat Panel",
+    "description": "Digests Epoint instant-messaging history, drafts work-hour task lists and todos, and sends confirmed replies back to the conversation. Open the full-screen panel from the chat icon at the sidebar foot; todo scanning and automatic follow-ups run in the background."
+  },
+  "panel": {
+    "title": "Epoint chat panel",
+    "subtitle": "Digest · Todos · Handle",
+    "close": "Close",
+    "refresh": "Refresh",
+    "loading": "Loading…",
+    "empty": "Nothing here yet",
+    "error": "Something went wrong"
+  },
+  "tabs": {
+    "digest": "Digest",
+    "todos": "Todos",
+    "report": "Task list",
+    "case": "Handle",
+    "audit": "Audit",
+    "settings": "Settings"
+  },
+  "status": {
+    "bridge": "Client link",
+    "bridgeOnline": "Connected",
+    "bridgeOffline": "Offline (local data only)",
+    "lastSync": "Last sync",
+    "msgCount": "Messages",
+    "patchState": "Send patch",
+    "patchApplied": "Applied",
+    "patchMissing": "Not applied",
+    "never": "Never"
+  },
+  "actions": {
+    "sync": "Sync now",
+    "scan": "Scan todos",
+    "generateReport": "Generate",
+    "export": "Export",
+    "dismiss": "Dismiss",
+    "restore": "Restore",
+    "handle": "Handle",
+    "send": "Send",
+    "toFollowup": "Make follow-up",
+    "regenerate": "Regenerate",
+    "save": "Save",
+    "cancel": "Cancel"
+  },
+  "range": {
+    "today": "Today",
+    "3d": "3 days",
+    "7d": "7 days",
+    "custom": "Custom"
+  }
+}

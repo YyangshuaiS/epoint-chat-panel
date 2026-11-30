@@ -1,0 +1,276 @@
+/**
+ * Client → Host 的操作分发。
+ *
+ * 面板（浏览器）通过同源 POST /epoint-chat-panel/api 调用这里的 op，
+ * 请求体形如 { op: 'listTodos', args: {...} }。
+ */
+import { readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { detectClientDir, dataDir } from '../paths.js';
+
+export function createApi(deps) {
+  const {
+    config,
+    store,
+    syncer,
+    digest,
+    todo,
+    report,
+    caseRunner,
+    sender,
+    llm,
+    patchStatus,
+    logger
+  } = deps;
+
+  const handlers = {
+    async status() {
+      const bridge = await deps.bridge.ping();
+      return {
+        bridge,
+        patch: await patchStatus(),
+        sync: syncer.status(),
+        msgCount: syncer.messageCount(),
+        lastSyncAt: syncer.lastSyncAt,
+        myUserId: syncer.myUserId(),
+        llm: { available: llm.available() },
+        paths: { dataDir: dataDir(), db: store.path }
+      };
+    },
+
+    async sync(args) {
+      const result = await syncer.run({ force: Boolean(args && args.force) });
+      return result;
+    },
+
+    async listConversations(args) {
+      return digest.listConversations(args || {});
+    },
+
+    async listMessages(args) {
+      return digest.listMessages(args || {});
+    },
+
+    async exportMessages(args) {
+      return digest.export(args || {}, (args && args.format) || 'markdown');
+    },
+
+    async generateReport(args) {
+      return report.generate(args || {});
+    },
+
+    async regenerateReportDay(args) {
+      return report.regenerateDay(String(args.reportId || ''), String(args.day || ''));
+    },
+
+    async latestReport() {
+      return report.latest();
+    },
+
+    async updateReportItem(args) {
+      return report.updateItem(String(args.itemId || ''), args.patch || {});
+    },
+
+    async exportReport(args) {
+      return report.export(String(args.reportId || ''), String(args.format || 'excel'), dataDir());
+    },
+
+    async scanTodos(args) {
+      return todo.scan({ force: Boolean(args && args.force) });
+    },
+
+    async listTodos(args) {
+      return todo.list(args || {});
+    },
+
+    async dismissTodo(args) {
+      return todo.dismiss(String(args.todoId || ''), args || {});
+    },
+
+    async restoreTodo(args) {
+      return todo.restore(String(args.todoId || ''));
+    },
+
+    async listSuppressions() {
+      return todo.listSuppressions();
+    },
+
+    async deleteSuppression(args) {
+      return todo.deleteSuppression(String(args.id || ''));
+    },
+
+    async createCase(args) {
+      if (args && args.todoId) return caseRunner.createFromTodo(String(args.todoId));
+      return caseRunner.createFromConversation({
+        conversationId: String(args.conversationId || ''),
+        messageUid: args.messageUid ? String(args.messageUid) : undefined
+      });
+    },
+
+    async analyzeCase(args) {
+      return caseRunner.analyze(String(args.caseId || ''));
+    },
+
+    async getCase(args) {
+      return caseRunner.get(String(args.caseId || ''));
+    },
+
+    async listCases() {
+      return caseRunner.list();
+    },
+
+    async updateDraft(args) {
+      return caseRunner.updateDraft(String(args.draftId || ''), String(args.content || ''));
+    },
+
+    async sendDraft(args) {
+      return sender.sendDraft(String(args.draftId || ''), { confirm: Boolean(args.confirm) });
+    },
+
+    async autoFollowup(args) {
+      return sender.autoFollowup(args || {});
+    },
+
+    async listAudit(args) {
+      return sender.listAudit(args || {});
+    },
+
+    async getSettings() {
+      return {
+        config: publicConfig(config),
+        projects: config.projects,
+        templates: config.followupTemplates,
+        sensitiveWords: config.sensitiveWords
+      };
+    },
+
+    async updateSensitiveWords(args) {
+      const words = Array.isArray(args && args.words) ? args.words : [];
+      config.sensitiveWords = words;
+      store.run(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        'sensitiveWords',
+        JSON.stringify(words)
+      );
+      return { ok: true, words };
+    },
+
+    async patchStatus() {
+      return patchStatus();
+    },
+
+    async tools() {
+      return { available: Boolean(store) };
+    },
+
+    /** 诊断：查看默认模型选择与模型流的原始分片。 */
+    async llmProbe(args) {
+      const selection = llm.selection();
+      if (!selection) return { selection: null, error: '没有可用的默认模型' };
+      const service = llm.ctx && typeof llm.ctx.get === 'function' ? llm.ctx.get('llm') : undefined;
+      if (!service) return { selection, error: '没有 llm 服务' };
+      const chunks = [];
+      try {
+        const stream = service.stream({
+          provider: selection.provider,
+          model: selection.model,
+          messages: [
+            {
+              role: 'user',
+              content: [{ type: 'text', text: String((args && args.prompt) || '只回复两个字：收到') }]
+            }
+          ],
+          maxTokens: 64
+        });
+        for await (const chunk of stream) {
+          chunks.push(chunk);
+          if (chunks.length >= 40) break;
+        }
+      } catch (error) {
+        return { selection, chunks, error: error instanceof Error ? error.message : String(error) };
+      }
+      let direct = '';
+      try {
+        direct = await llm.complete({ prompt: String((args && args.prompt) || '只回复两个字：收到'), maxTokens: Number((args && args.maxTokens) || 128), reasoningEffort: args && args.effort });
+      } catch (error) {
+        direct = `ERR: ${error instanceof Error ? error.message : String(error)}`;
+      }
+      return { selection, chunkCount: chunks.length, direct };
+    }
+  };
+
+  return async function dispatch(payload) {
+    const op = payload && typeof payload.op === 'string' ? payload.op : '';
+    const handler = handlers[op];
+    if (!handler) {
+      return { ok: false, error: `未知操作：${op}` };
+    }
+    try {
+      const result = await handler(payload.args || {});
+      return { ok: true, data: result === undefined ? null : result };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.warn(`操作 ${op} 失败：${message}`);
+      return { ok: false, error: message };
+    }
+  };
+}
+
+/** 暴露给面板的配置（不含任何密钥或本机敏感路径细节）。 */
+function publicConfig(config) {
+  return {
+    mcpPort: config.mcpPort,
+    syncIntervalSec: config.syncIntervalSec,
+    scanIntervalSec: config.scanIntervalSec,
+    autoFollowup: config.autoFollowup,
+    autoFollowupDailyLimit: config.autoFollowupDailyLimit,
+    autoFollowupCooldownMin: config.autoFollowupCooldownMin,
+    perDayTasks: config.perDayTasks,
+    keepWeekend: config.keepWeekend,
+    projects: (config.projects || []).map((project) => ({
+      id: project.id,
+      name: project.name,
+      aliases: project.aliases,
+      keywords: project.keywords
+    }))
+  };
+}
+
+/** 补丁状态检测：看客户端 mcp-tools.js 里是否已包含 send_message。 */
+export function createPatchStatus(config) {
+  return async function patchStatus() {
+    const client = detectClientDir(config.clientDir);
+    if (!client) {
+      return { applied: false, detected: false, message: '未找到 EpointMsg 客户端安装目录' };
+    }
+    const backups = listBackups(client.dir);
+    return {
+      applied: null,
+      detected: true,
+      clientDir: client.dir,
+      asar: client.asar,
+      asarSize: safeSize(client.asar),
+      backups,
+      message: '请运行 scripts/patch-mcp/status.js 获取精确补丁状态'
+    };
+  };
+}
+
+function listBackups(dir) {
+  try {
+    return readdirSync(dir)
+      .filter((name) => /^app\.asar\.bak/.test(name))
+      .map((name) => ({ name, size: safeSize(join(dir, name)) }))
+      .slice(0, 10);
+  } catch {
+    return [];
+  }
+}
+
+function safeSize(path) {
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
+}

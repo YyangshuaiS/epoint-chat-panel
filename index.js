@@ -1,0 +1,537 @@
+/**
+ * 新点即时通讯智能面板 · Host 插件入口。
+ *
+ * 职责：MCP 同步、SQLite 存储、待办/任务清单引擎、办理工作台、发送与审计，
+ * 以及把面板需要的操作通过同源 HTTP 路由暴露给浏览器端（client.js）。
+ * 不渲染任何 UI。
+ */
+import { resolveConfig } from './src/config.js';
+import { dbPath, detectClientDir, detectSettingPath, dataDir } from './src/paths.js';
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { openStore } from './src/store/db.js';
+import { McpBridge } from './src/bridge/mcp.js';
+import { Syncer } from './src/sync/syncer.js';
+import { DigestEngine } from './src/engine/digest.js';
+import { TodoEngine } from './src/engine/todo.js';
+import { ReportEngine } from './src/engine/report.js';
+import { LlmHelper } from './src/engine/llm.js';
+import { CaseRunner } from './src/case/runner.js';
+import { Sender } from './src/send/sender.js';
+import { createApi, createPatchStatus } from './src/api/routes.js';
+
+const API_PATH = '/epoint-chat-panel/api';
+const DEFAULT_EVENT_LIMIT = 5;
+
+function createLogger() {
+  const prefix = '[epoint-chat-panel]';
+  const write = (level, args) => {
+    const text = args
+      .map((arg) => {
+        if (arg instanceof Error) return `${arg.message}\n${arg.stack || ''}`;
+        if (typeof arg === 'object') {
+          try {
+            return JSON.stringify(arg);
+          } catch {
+            return String(arg);
+          }
+        }
+        return String(arg);
+      })
+      .join(' ');
+    const line = `${new Date().toISOString()} [${level}] ${text}`;
+    const method = level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'log';
+    console[method](prefix, text);
+    try {
+      appendFileSync(join(dataDir(), 'plugin.log'), `${line}\n`);
+    } catch {
+      /* 日志失败不能影响主流程 */
+    }
+  };
+  return {
+    info: (...args) => write('info', args),
+    warn: (...args) => write('warn', args),
+    error: (...args) => write('error', args)
+  };
+}
+
+/** 兼容不同宿主的 logger（有 ctx.logger 就优先用）。 */
+function loggerOf(ctx) {
+  const fallback = createLogger();
+  const host = ctx && typeof ctx.get === 'function' ? ctx.get('logger') : undefined;
+  if (!host || typeof host.info !== 'function') return fallback;
+  return {
+    info: (...args) => host.info(...args),
+    warn: (...args) => (host.warn || host.info)(...args),
+    error: (...args) => (host.error || host.warn || host.info)(...args)
+  };
+}
+
+export function apply(ctx, rawConfig) {
+  const config = resolveConfig(rawConfig);
+  let logger;
+  try {
+    mkdirSync(dataDir(), { recursive: true });
+  } catch {
+    /* 目录创建失败时退化到 console */
+  }
+  logger = loggerOf(ctx);
+  logger.info('插件开始加载');
+
+  // 配置里的敏感词若已由面板保存过，优先用库里的
+  let ready = null;
+  const listeners = new Set();
+  const state = {
+    store: null,
+    bridge: null,
+    syncer: null,
+    digest: null,
+    todo: null,
+    report: null,
+    caseRunner: null,
+    sender: null,
+    llm: null,
+    dispatch: null,
+    lastEvent: null,
+    disposed: false
+  };
+
+  /** 向面板推事件（客户端轮询 status 时取走最近一条）。 */
+  function emit(type, payload) {
+    state.lastEvent = { id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, type, payload, at: Date.now() };
+    for (const listener of listeners) {
+      try {
+        listener(state.lastEvent);
+      } catch {
+        /* 监听者异常不影响主流程 */
+      }
+    }
+  }
+
+  async function ensureReady() {
+    if (state.disposed) throw new Error('插件已卸载');
+    if (ready) return ready;
+    ready = (async () => {
+      const store = await openStore(dbPath());
+      state.store = store;
+
+      // 敏感词覆盖
+      const saved = store.get("SELECT value FROM settings WHERE key = 'sensitiveWords'");
+      if (saved && saved.value) {
+        try {
+          const words = JSON.parse(saved.value);
+          if (Array.isArray(words) && words.length) config.sensitiveWords = words;
+        } catch {
+          /* 忽略损坏的值 */
+        }
+      }
+
+      const resolvePaths = () => {
+        const client = detectClientDir(config.clientDir);
+        return {
+          clientDir: client ? client.dir : null,
+          settingPath: detectSettingPath(config.settingPath, client ? client.dir : null)
+        };
+      };
+
+      const bridge = new McpBridge(config, resolvePaths);
+      state.bridge = bridge;
+      const llm = new LlmHelper(ctx, logger);
+      state.llm = llm;
+      const syncer = new Syncer({
+        bridge,
+        store,
+        config,
+        logger,
+        onProgress: (progress) => emit('sync.progress', progress)
+      });
+      state.syncer = syncer;
+      state.digest = new DigestEngine({ store, config });
+      state.todo = new TodoEngine({ store, config, llm, logger, syncer });
+      state.report = new ReportEngine({ store, config, llm, logger });
+      state.caseRunner = new CaseRunner({ store, config, llm, logger, syncer });
+      state.sender = new Sender({ bridge, store, config, logger, caseRunner: state.caseRunner });
+
+      const patchStatus = createPatchStatus(config);
+      state.dispatch = createApi({
+        config,
+        store,
+        bridge,
+        syncer,
+        digest: state.digest,
+        todo: state.todo,
+        report: state.report,
+        caseRunner: state.caseRunner,
+        sender: state.sender,
+        llm,
+        patchStatus,
+        logger
+      });
+      return state;
+    })();
+    return ready;
+  }
+
+  // ---- 给 agent 用的工具（发送类工具不注册，避免模型自主发送） ----
+  try {
+    registerTools(ctx, { ensureReady, config, logger });
+  } catch (error) {
+    logger.error(`注册工具失败：${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  // ---- HTTP 路由：面板的所有读写都走这里（同源、带认证 cookie） ----
+  const webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined;
+  if (!webServer || typeof webServer.register !== 'function') {
+    logger.warn('当前 profile 没有 webServer 服务，面板将无法读取数据（插件仍保持加载）');
+  } else {
+    try {
+      ctx.effect(() =>
+        webServer.register({
+          kind: 'prefix',
+          path: API_PATH,
+          handler: (req, res) => handleApiRequest(req, res, { ensureReady, logger })
+        })
+      );
+      logger.info(`已注册面板 API：${API_PATH}`);
+    } catch (error) {
+      logger.error(`注册面板 API 失败：${error instanceof Error ? error.message : String(error)}`);
+      // 退回 resource 形式（只支持 GET，但能证明路由可用）
+      try {
+        ctx.effect(() =>
+          webServer.register({
+            kind: 'prefix',
+            path: API_PATH,
+            resource: async (request) => {
+              const url = new URL(request.url);
+              const op = url.searchParams.get('op') || 'status';
+              try {
+                await ensureReady();
+                const result = await state.dispatch({ op, args: Object.fromEntries(url.searchParams) });
+                return new Response(JSON.stringify(result), {
+                  status: 200,
+                  headers: { 'content-type': 'application/json; charset=utf-8' }
+                });
+              } catch (inner) {
+                return new Response(JSON.stringify({ ok: false, error: String(inner) }), {
+                  status: 500,
+                  headers: { 'content-type': 'application/json; charset=utf-8' }
+                });
+              }
+            }
+          })
+        );
+        logger.info('已退回 resource 形式注册面板 API');
+      } catch (inner) {
+        logger.error(`resource 形式注册也失败：${inner instanceof Error ? inner.message : String(inner)}`);
+      }
+    }
+  }
+
+  async function handleApiRequest(req, res, context) {
+    const { ensureReady: readyFn, logger: log } = context;
+    try {
+      if (req.method !== 'POST') {
+        return writeJson(res, 405, { ok: false, error: '只接受 POST' });
+      }
+      // 只接受本机来源
+      const origin = req.headers.origin;
+      if (origin && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(origin)) {
+        return writeJson(res, 403, { ok: false, error: '拒绝跨站请求' });
+      }
+      const raw = await readBody(req, 2 * 1024 * 1024);
+      let payload = {};
+      if (raw) {
+        try {
+          payload = JSON.parse(raw);
+        } catch {
+          return writeJson(res, 400, { ok: false, error: '请求体不是合法 JSON' });
+        }
+      }
+      if (payload.op === 'events') {
+        return writeJson(res, 200, { ok: true, data: state.lastEvent });
+      }
+      await readyFn();
+      const result = await state.dispatch(payload);
+      return writeJson(res, 200, result);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log.error(`API 处理失败：${message}`);
+      return writeJson(res, 500, { ok: false, error: message });
+    }
+  }
+
+  // ---- 定时器：增量同步 + 待办扫描 ----
+  ctx.effect(() => {
+    let stopped = false;
+    let syncTimer = null;
+    let scanTimer = null;
+
+    const startSync = () => {
+      syncTimer = setInterval(() => {
+        if (stopped) return;
+        ensureReady()
+          .then((deps) => {
+            if (deps.syncer.running) return;
+            return deps.syncer.run().catch((error) => logger.warn(`定时同步失败：${error.message}`));
+          })
+          .catch((error) => logger.warn(`定时同步初始化失败：${error instanceof Error ? error.message : String(error)}`));
+      }, Math.max(15, Number(config.syncIntervalSec) || 60) * 1000);
+      if (typeof syncTimer.unref === 'function') syncTimer.unref();
+    };
+
+    const startScan = () => {
+      scanTimer = setInterval(() => {
+        if (stopped) return;
+        ensureReady()
+          .then((deps) => deps.todo.scan())
+          .then((result) => {
+            if (result && result.created) emit('todo.created', { count: result.created });
+          })
+          .catch((error) => logger.warn(`定时扫描失败：${error instanceof Error ? error.message : String(error)}`));
+      }, Math.max(60, Number(config.scanIntervalSec) || 300) * 1000);
+      if (typeof scanTimer.unref === 'function') scanTimer.unref();
+    };
+
+    startSync();
+    startScan();
+    // 启动后 10 秒做一次轻量同步，让面板尽快有数据
+    const kickoff = setTimeout(() => {
+      ensureReady()
+        .then((deps) => deps.syncer.run())
+        .catch((error) => logger.warn(`首次同步失败：${error instanceof Error ? error.message : String(error)}`));
+    }, 10000);
+    if (typeof kickoff.unref === 'function') kickoff.unref();
+
+    return () => {
+      stopped = true;
+      if (syncTimer) clearInterval(syncTimer);
+      if (scanTimer) clearInterval(scanTimer);
+      clearTimeout(kickoff);
+      // 先停调度，再关库：避免还在跑的同步/扫描访问已关闭的连接
+      state.disposed = true;
+      if (state.store) {
+        try {
+          state.store.close();
+        } catch {
+          /* 关闭异常不影响卸载 */
+        }
+      }
+    };
+  });
+
+
+  logger.info(`已加载（数据目录 ${dataDir()}）`);
+}
+
+/** 注册检索类工具（`chat_send_message` 刻意不注册，避免模型自主发送）。 */
+function registerTools(ctx, { ensureReady, config, logger }) {
+  const rawTools = typeof ctx.get === 'function' ? ctx.get('tools') : undefined;
+  if (!rawTools || typeof rawTools.register !== 'function') return;
+
+  /** 统一的文本输出声明。 */
+  const textOutput = {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: { text: { type: 'string', description: '结果正文' } },
+      required: ['text']
+    },
+    render: (_args, value) => [{ type: 'text', text: String((value && value.text) || '') }]
+  };
+
+  const definitions = [
+    {
+      name: 'chat_search_messages',
+      description: '在本地已同步的即时通讯记录里检索消息，返回命中的消息片段与会话信息。',
+      parameters: {
+        type: 'object',
+        properties: {
+          keyword: { type: 'string', description: '要检索的关键词' },
+          conversationId: { type: 'string', description: '限定会话 id（形如 1_<userId> 或 3_<groupId>），可省略' },
+          from: { type: 'number', description: '起始毫秒时间戳，可省略' },
+          to: { type: 'number', description: '结束毫秒时间戳，可省略' },
+          limit: { type: 'number', description: '返回条数上限，默认 20，最大 100' }
+        },
+        required: ['keyword']
+      },
+      output: textOutput,
+      async execute(args) {
+        const { store } = await ensureReady();
+        const limit = Math.min(Number(args.limit) || 20, 100);
+        const params = [`%${String(args.keyword || '')}%`];
+        let sql = `SELECT m.message_uid AS uid, m.conversation_id AS conversationId, c.title AS conversationTitle,
+                          m.sender_name AS senderName, m.direction, m.content_text AS text, m.sent_time AS sentTime
+                   FROM messages m LEFT JOIN conversations c ON c.id = m.conversation_id
+                   WHERE m.content_text LIKE ?`;
+        if (args.conversationId) {
+          sql += ' AND m.conversation_id = ?';
+          params.push(String(args.conversationId));
+        }
+        if (args.from) {
+          sql += ' AND m.sent_time >= ?';
+          params.push(Number(args.from));
+        }
+        if (args.to) {
+          sql += ' AND m.sent_time <= ?';
+          params.push(Number(args.to));
+        }
+        sql += ' ORDER BY m.sent_time DESC LIMIT ?';
+        params.push(limit);
+        const rows = store.all(sql, ...params);
+        return {
+          text: rows.length
+            ? rows
+                .map(
+                  (row) =>
+                    `${readableTime(row.sentTime)} [${row.conversationTitle || row.conversationId}] ${row.direction === 1 ? '我' : row.senderName}: ${row.text}`
+                )
+                .join('\n')
+            : '未在本地库中找到匹配的消息'
+        };
+      }
+    },
+    {
+      name: 'chat_get_thread',
+      description: '取某个会话最近的消息上下文，用于还原问题经过。',
+      parameters: {
+        type: 'object',
+        properties: {
+          conversationId: { type: 'string', description: '会话 id（形如 1_<userId> 或 3_<groupId>）' },
+          limit: { type: 'number', description: '返回条数，默认 20，最大 60' }
+        },
+        required: ['conversationId']
+      },
+      output: textOutput,
+      async execute(args) {
+        const { store } = await ensureReady();
+        const limit = Math.min(Number(args.limit) || 20, 60);
+        const rows = store.all(
+          `SELECT sender_name AS senderName, direction, content_text AS text, sent_time AS sentTime
+           FROM messages WHERE conversation_id = ? ORDER BY sent_time DESC LIMIT ?`,
+          String(args.conversationId || ''),
+          limit
+        );
+        return {
+          text:
+            rows
+              .reverse()
+              .map(
+                (row) => `${readableTime(row.sentTime)} ${row.direction === 1 ? '我' : row.senderName}: ${row.text}`
+              )
+              .join('\n') || '该会话没有本地消息'
+        };
+      }
+    },
+    {
+      name: 'project_locate',
+      description: '根据消息内容推断属于哪个项目（淮安/临沂/无锡），并给出三层代码路径与可写模块。',
+      parameters: {
+        type: 'object',
+        properties: { text: { type: 'string', description: '要判断的项目相关文本' } },
+        required: ['text']
+      },
+      output: textOutput,
+      async execute(args) {
+        await ensureReady();
+        const { matchProject, writableModulesOf } = await import('./src/config.js');
+        const project = matchProject(config.projects, String(args.text || ''));
+        if (!project) {
+          return { text: '未能从文本判断项目，需要确认是淮安、临沂还是无锡。' };
+        }
+        return {
+          text: [
+            `项目：${project.name}`,
+            `项目层：${project.repoProject}`,
+            project.repoProvince ? `省版层：${project.repoProvince}（只读）` : '',
+            project.repoProduct ? `产品层：${project.repoProduct}（只读）` : '',
+            project.claudeMdPath ? `项目约定：${project.claudeMdPath}` : '',
+            `可改模块：${writableModulesOf(project).join('、') || '未见声明'}`
+          ]
+            .filter(Boolean)
+            .join('\n')
+        };
+      }
+    },
+    {
+      name: 'code_search',
+      description: '在指定项目的代码层里做文本检索，返回 文件:行号 命中，用于给答复提供可回查的依据。',
+      parameters: {
+        type: 'object',
+        properties: {
+          project: { type: 'string', description: '项目 id：huaian / linyi / wuxi，可省略（默认第一个项目）' },
+          pattern: { type: 'string', description: '检索关键词或正则，多个词用空格分隔' },
+          limit: { type: 'number', description: '命中条数上限，默认 30，最大 80' }
+        },
+        required: ['pattern']
+      },
+      output: textOutput,
+      async execute(args) {
+        await ensureReady();
+        const { searchCode } = await import('./src/case/code-search.js');
+        const { layeredRoots } = await import('./src/case/runner.js');
+        const projects = config.projects || [];
+        const project =
+          projects.find((entry) => entry.id === args.project) ||
+          projects.find((entry) => entry.name === args.project) ||
+          projects[0];
+        if (!project) return { text: '没有配置任何项目路径' };
+        const result = searchCode(layeredRoots(project), {
+          pattern: String(args.pattern || ''),
+          limit: Math.min(Number(args.limit) || 30, 80)
+        });
+        return {
+          text: result.hits.length
+            ? result.hits.map((hit) => `${hit.relative}:${hit.line} — ${hit.text}`).join('\n')
+            : '未在项目中找到匹配内容'
+        };
+      }
+    }
+  ];
+
+  for (const definition of definitions) {
+    try {
+      ctx.effect(() => rawTools.register(definition));
+    } catch (error) {
+      logger.warn(`注册工具 ${definition.name} 失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}
+
+/** 毫秒时间戳 → 'YYYY-MM-DD HH:mm'。 */
+function readableTime(timestamp) {
+  const value = Number(timestamp);
+  if (!value) return '';
+  const date = new Date(value);
+  const pad = (num) => String(num).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function writeJson(res, status, body) {
+  if (res.writableEnded) return;
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(text),
+    'cache-control': 'no-store'
+  });
+  res.end(text);
+}
+
+/** 读取请求体（带大小上限）。 */
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('请求体过大'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
