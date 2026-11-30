@@ -1,0 +1,59 @@
+# epoint-chat-panel · 项目记忆
+
+DSH 插件：把「翻聊天记录」变成「自动整理 + 自动待办 + 一键办理」。Host 侧 Node，Client 侧浏览器 React，数据来自本机 EpointMsg 客户端的内置 MCP（`127.0.0.1:9527`）。
+
+需求原文：`C:\Users\89516\dsh-workspace\epoint_msg\out\智能面板需求文档.md`
+详细交接：[docs/HANDOVER.md](docs/HANDOVER.md)　验收记录：[docs/VERIFY.md](docs/VERIFY.md)
+
+## 常用命令
+
+```bash
+# 插件重载（改了 Host 代码后；Client 代码改完刷新页面即可）
+#   plugin_manager set_plugin target=include:epoint-chat-panel enabled=false → true
+
+# 看插件日志（Host 侧唯一可靠诊断来源）
+tail -40 ~/.dsh/epoint-chat-panel/plugin.log
+
+# 客户端发送补丁
+node scripts/patch-mcp/status.js          # 状态（含「可升级」提示）
+node scripts/patch-mcp/apply.js --dry-run # 只生成并校验，不动客户端
+node scripts/patch-mcp/apply.js           # 打补丁（需先退出客户端，--force 可自动结束）
+node scripts/patch-mcp/revert.js          # 回滚
+
+# 数据库
+#   ~/.dsh/epoint-chat-panel/panel.db（SQLite，node:sqlite，无需原生模块）
+```
+
+## 关键约束（踩过的坑）
+
+1. **Host 注册必须等服务就绪**：重启 Harness 时插件可能先于 `webServer` / `tools` 激活，`ctx.get()` 会拿到 undefined。已用 `registerWhenReady()` 轮询重试（每 500ms，最多 30s）。新增服务依赖照此办理。
+2. **面板底色用 `--dsw-alias-bg-layer-1`**：装壁纸插件时 `--dsw-alias-bg-base` 在 body 上被置为 `transparent`，用它会透出壁纸。
+3. **Client 不能用 JSX**，也不能 `require('@deepseek-ai/dsh-client-ui-*')`；React 从 `require('react')` 取。手写 `h()`。
+4. **面板是 main 槽位的整页**，不是浮层：注册 `{ name:'main', key:'epoint-chat-panel' }`，用 `ctx.get('layout').selectPanel(key)` 切换，`null` 返回对话。
+5. **LLM 要压低推理档**：默认模型 reasoningEffort=max 会把 token 全用在推理上导致正文为空。`LlmHelper` 默认传 `low` 并在报错时回退不传。
+6. **改 asar 的补丁**：客户端运行时 `rename/unlink` 会 EBUSY（共享读锁），`apply.js` 已内置「原子 rename → 原地覆写」兜底；写回前会做结构校验（文件数/区间/完整性/标记）。
+7. **改 client.js 时的换行**：文件是 CRLF，脚本里按 `\n` 写的锚点必须先规范化，否则全部匹配失败。
+8. **不要用 `String.replace` 配模糊锚点**改大文件：`return {` 这类片段会命中错误位置把代码截断。用长锚点或按函数边界切。
+
+## 目录
+
+```
+index.js        Host：装配服务、HTTP 路由(/epoint-chat-panel/api)、定时器、4 个 agent 工具
+client.js       面板 UI：main 整页 + 标题栏入口 + 侧边栏「更多」菜单入口
+src/bridge/     MCP 客户端、令牌解密（内存中，不落盘）
+src/store/      SQLite 迁移与连接
+src/sync/       增量/续拉同步 + 姓名补全
+src/engine/     消息整理、待办、任务清单、LLM 封装
+src/case/       办理工作台、代码检索
+src/send/       发送、模板、限流、审计
+src/api/        面板 op 分发
+scripts/patch-mcp/  客户端 asar 补丁工具
+```
+
+## 数据流
+
+```
+EpointMsg MCP(9527) → syncer → SQLite → digest/todo/report/case engines → HTTP API → 面板
+                                              ↓
+                                     ctx.llm（待办精炼/任务清单/草稿，会把消息原文发给模型）
+```

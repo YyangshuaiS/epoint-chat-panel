@@ -2,3 +2,4 @@ node_modules/
 *.log
 .tmp*
 verify.xlsx
+docs/*.png
