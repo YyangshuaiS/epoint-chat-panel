@@ -67,6 +67,46 @@ function loggerOf(ctx) {
   };
 }
 
+/**
+ * 等服务就绪后再执行注册。
+ *
+ * 重启 Harness 时各插件的激活顺序不保证，本插件可能在 webServer / tools
+ * 之前 apply；此时同步取服务会拿到 undefined，导致面板 API 或工具没注册。
+ * 这里先尝试一次，未就绪则短间隔重试，插件卸载时清理定时器。
+ */
+function registerWhenReady(ctx, serviceName, run, logger, { retries = 60, interval = 500 } = {}) {
+  let stopped = false;
+  let timer = null;
+  let done = false;
+  const stop = () => {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+  };
+  const attempt = (left) => {
+    if (stopped || done) return;
+    const service = typeof ctx.get === 'function' ? ctx.get(serviceName) : undefined;
+    if (service) {
+      done = true;
+      try {
+        run(service);
+      } catch (error) {
+        logger.error(`${serviceName} 注册失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+      return;
+    }
+    if (left <= 0) {
+      logger.warn(`${serviceName} 服务始终未就绪，相关能力未注册（插件仍保持加载）`);
+      return;
+    }
+    timer = setTimeout(() => attempt(left - 1), interval);
+    if (typeof timer.unref === 'function') timer.unref();
+  };
+  ctx.effect(() => {
+    attempt(retries);
+    return stop;
+  });
+}
+
 export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig);
   let logger;
@@ -177,18 +217,25 @@ export function apply(ctx, rawConfig) {
   }
 
   // ---- 给 agent 用的工具（发送类工具不注册，避免模型自主发送） ----
-  try {
-    registerTools(ctx, { ensureReady, config, logger });
-  } catch (error) {
-    logger.error(`注册工具失败：${error instanceof Error ? error.message : String(error)}`);
-  }
+  registerWhenReady(
+    ctx,
+    'tools',
+    (tools) => {
+      registerTools(ctx, tools, { ensureReady, config, logger });
+      logger.info('已注册 agent 工具：chat_search_messages / chat_get_thread / project_locate / code_search');
+    },
+    logger
+  );
 
   // ---- HTTP 路由：面板的所有读写都走这里（同源、带认证 cookie） ----
-  const webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined;
-  if (!webServer || typeof webServer.register !== 'function') {
-    logger.warn('当前 profile 没有 webServer 服务，面板将无法读取数据（插件仍保持加载）');
-  } else {
-    try {
+  registerWhenReady(
+    ctx,
+    'webServer',
+    (webServer) => {
+      if (typeof webServer.register !== 'function') {
+        logger.warn('webServer 不支持 register，面板 API 未注册');
+        return;
+      }
       ctx.effect(() =>
         webServer.register({
           kind: 'prefix',
@@ -197,39 +244,9 @@ export function apply(ctx, rawConfig) {
         })
       );
       logger.info(`已注册面板 API：${API_PATH}`);
-    } catch (error) {
-      logger.error(`注册面板 API 失败：${error instanceof Error ? error.message : String(error)}`);
-      // 退回 resource 形式（只支持 GET，但能证明路由可用）
-      try {
-        ctx.effect(() =>
-          webServer.register({
-            kind: 'prefix',
-            path: API_PATH,
-            resource: async (request) => {
-              const url = new URL(request.url);
-              const op = url.searchParams.get('op') || 'status';
-              try {
-                await ensureReady();
-                const result = await state.dispatch({ op, args: Object.fromEntries(url.searchParams) });
-                return new Response(JSON.stringify(result), {
-                  status: 200,
-                  headers: { 'content-type': 'application/json; charset=utf-8' }
-                });
-              } catch (inner) {
-                return new Response(JSON.stringify({ ok: false, error: String(inner) }), {
-                  status: 500,
-                  headers: { 'content-type': 'application/json; charset=utf-8' }
-                });
-              }
-            }
-          })
-        );
-        logger.info('已退回 resource 形式注册面板 API');
-      } catch (inner) {
-        logger.error(`resource 形式注册也失败：${inner instanceof Error ? inner.message : String(inner)}`);
-      }
-    }
-  }
+    },
+    logger
+  );
 
   async function handleApiRequest(req, res, context) {
     const { ensureReady: readyFn, logger: log } = context;
@@ -334,8 +351,7 @@ export function apply(ctx, rawConfig) {
 }
 
 /** 注册检索类工具（`chat_send_message` 刻意不注册，避免模型自主发送）。 */
-function registerTools(ctx, { ensureReady, config, logger }) {
-  const rawTools = typeof ctx.get === 'function' ? ctx.get('tools') : undefined;
+function registerTools(ctx, rawTools, { ensureReady, config, logger }) {
   if (!rawTools || typeof rawTools.register !== 'function') return;
 
   /** 统一的文本输出声明。 */

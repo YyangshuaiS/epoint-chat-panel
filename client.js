@@ -37,7 +37,11 @@ window.__ModuleLoader__.load({
         headers: { 'content-type': 'application/json', 'x-epoint-panel': '1' },
         body: JSON.stringify({ op, args: args || {} })
       });
-      const payload = await response.json().catch(() => ({ ok: false, error: '响应不是 JSON' }));
+      // 404/405 说明 Host 侧接口还没注册（插件刚启动或未加载），给出可操作的提示
+      if (response.status === 404 || response.status === 405) {
+        throw new Error('插件接口未就绪：请刷新页面；若仍失败，在 Plugins 里确认「新点通讯面板」已启用');
+      }
+      const payload = await response.json().catch(() => ({ ok: false, error: `响应不是 JSON（HTTP ${response.status}）` }));
       if (!payload || payload.ok !== true) throw new Error((payload && payload.error) || '请求失败');
       return payload.data;
     }
