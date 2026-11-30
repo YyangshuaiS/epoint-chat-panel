@@ -282,7 +282,7 @@ export function apply(ctx, rawConfig) {
         ensureReady()
           .then((deps) => {
             if (deps.syncer.running) return;
-            return deps.syncer.run().catch((error) => logger.warn(`定时同步失败：${error.message}`));
+            return deps.syncer.run({ incremental: true }).catch((error) => logger.warn(`定时同步失败：${error.message}`));
           })
           .catch((error) => logger.warn(`定时同步初始化失败：${error instanceof Error ? error.message : String(error)}`));
       }, Math.max(15, Number(config.syncIntervalSec) || 60) * 1000);
@@ -307,7 +307,7 @@ export function apply(ctx, rawConfig) {
     // 启动后 10 秒做一次轻量同步，让面板尽快有数据
     const kickoff = setTimeout(() => {
       ensureReady()
-        .then((deps) => deps.syncer.run())
+        .then((deps) => deps.syncer.run({ incremental: true }))
         .catch((error) => logger.warn(`首次同步失败：${error instanceof Error ? error.message : String(error)}`));
     }, 10000);
     if (typeof kickoff.unref === 'function') kickoff.unref();

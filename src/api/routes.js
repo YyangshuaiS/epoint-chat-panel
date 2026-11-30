@@ -39,7 +39,10 @@ export function createApi(deps) {
     },
 
     async sync(args) {
-      const result = await syncer.run({ force: Boolean(args && args.force) });
+      const result = await syncer.run({
+        force: Boolean(args && args.force),
+        incremental: Boolean(args && args.incremental)
+      });
       return result;
     },
 

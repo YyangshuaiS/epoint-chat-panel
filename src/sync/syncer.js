@@ -20,7 +20,9 @@ export class Syncer {
     this.logger = logger;
     this.onProgress = onProgress || (() => {});
     this.running = false;
-    this.lastSyncAt = 0;
+    // 重启后也要能走增量：从上次同步时间恢复
+    const saved = store.get("SELECT value FROM settings WHERE key = 'lastSyncAt'");
+    this.lastSyncAt = saved && Number(saved.value) ? Number(saved.value) : 0;
     this.lastError = null;
   }
 
@@ -41,7 +43,9 @@ export class Syncer {
 
   /**
    * 执行一次同步。
-   * @param {{force?: boolean, onProgress?: (p: {phase: string, done: number, total: number, added: number}) => void}} options
+   * @param {{force?: boolean, incremental?: boolean, onProgress?: Function}} options
+   *   incremental=true 时只处理「有更新」的会话（定时同步用），
+   *   否则遍历全部会话（首次全量或手动全量）。
    */
   async run(options = {}) {
     if (this.running) return { skipped: true, reason: 'already-running' };
@@ -50,9 +54,16 @@ export class Syncer {
     const progress = options.onProgress || this.onProgress;
     let added = 0;
     try {
-      const conversations = await this.bridge.listConversations({ pageSize: 50 });
-      progress({ phase: 'conversations', done: 0, total: conversations.length, added: 0 });
-      this.upsertConversations(conversations);
+      const all = await this.bridge.listConversations({ pageSize: 50 });
+      progress({ phase: 'conversations', done: 0, total: all.length, added: 0 });
+      this.upsertConversations(all);
+
+      // 增量模式：只碰上次同步之后有新消息的会话，避免每轮扫 400+ 会话
+      let conversations = all;
+      if (options.incremental && this.lastSyncAt) {
+        const since = this.lastSyncAt - 5 * 60 * 1000;
+        conversations = all.filter((conv) => Number(conv.sentTime || (conv.latestMessage && conv.latestMessage.sentTime) || 0) > since);
+      }
 
       let index = 0;
       for (const conv of conversations) {
@@ -75,8 +86,8 @@ export class Syncer {
       } catch (error) {
         this.logger.warn(`补全发送者姓名失败：${error instanceof Error ? error.message : String(error)}`);
       }
-      progress({ phase: 'done', done: total(conversations), total: total(conversations), added });
-      return { added, total: this.messageCount(), ms };
+      progress({ phase: 'done', done: conversations.length, total: conversations.length, added });
+      return { added, total: this.messageCount(), ms, conversations: conversations.length };
     } catch (error) {
       this.lastError = error instanceof Error ? error.message : String(error);
       throw error;
