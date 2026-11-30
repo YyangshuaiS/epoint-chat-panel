@@ -72,7 +72,8 @@ export class LlmHelper {
       model: selection.model,
       system: request.system,
       messages: [{ role: 'user', content: [{ type: 'text', text: request.prompt }] }],
-      maxTokens: request.maxTokens || 4000
+      maxTokens: request.maxTokens || 4000,
+      timeoutMs: request.timeoutMs || 120000
     };
     if (typeof request.temperature === 'number') base.temperature = request.temperature;
     if (request.signal) base.signal = request.signal;
@@ -99,10 +100,22 @@ export class LlmHelper {
   }
 
   async streamOnce(llm, options) {
+    // 模型或网络挂起时必须能自己结束，否则调用方的 running 锁会永久卡住
+    const timeoutMs = Number(options.timeoutMs) || 120000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     const chunks = [];
-    for await (const chunk of llm.stream(options)) {
-      chunks.push(chunk);
-      if (chunk && chunk.type === 'finish') break;
+    try {
+      const stream = llm.stream({ ...options, signal: controller.signal });
+      for await (const chunk of stream) {
+        chunks.push(chunk);
+        if (chunk && chunk.type === 'finish') break;
+      }
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error(`模型调用超时（${Math.round(timeoutMs / 1000)} 秒未完成）`);
+      throw error;
+    } finally {
+      clearTimeout(timer);
     }
     const { text, reasoning } = pickText(chunks);
     const finish = chunks.find((chunk) => chunk && chunk.type === 'finish');

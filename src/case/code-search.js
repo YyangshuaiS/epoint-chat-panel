@@ -42,7 +42,9 @@ export function searchCode(roots, options = {}) {
       continue;
     }
     if (!stat.isDirectory()) continue;
-    const files = Array.from(walk(root.path));
+    // 枚举阶段也受配额约束，避免一次性把整棵源码树读进内存
+    const budget = { count: 0, limit: maxFiles };
+    const files = Array.from(walk(root.path, 0, budget));
     // 主源码（src/main）优先，避免在生成物/前端资源里耗尽配额
     files.sort((a, b) => priorityOf(a) - priorityOf(b));
     for (const file of files) {
@@ -87,8 +89,10 @@ export function buildPattern(source) {
   // 已经是正则形式时直接使用
   if (raw.startsWith('/') && raw.lastIndexOf('/') > 0) {
     const last = raw.lastIndexOf('/');
+    // 去掉 g/y：带状态的 exec/test 会跨行保留 lastIndex，导致隔行漏匹配
+    const flags = (raw.slice(last + 1) || 'i').replace(/[gy]/g, '');
     try {
-      return new RegExp(raw.slice(1, last), raw.slice(last + 1) || 'i');
+      return new RegExp(raw.slice(1, last), flags);
     } catch {
       /* 退回转义匹配 */
     }
@@ -120,8 +124,8 @@ function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** 同步目录遍历（生成器，带跳过规则）。 */
-function* walk(dir, depth = 0) {
+/** 同步目录遍历（生成器，带跳过规则与硬上限，避免在几十万文件的仓库上把内存撑爆）。 */
+function* walk(dir, depth = 0, budget = { count: 0, limit: 60000 }) {
   if (depth > 12) return;
   let entries;
   try {
@@ -130,16 +134,20 @@ function* walk(dir, depth = 0) {
     return;
   }
   for (const entry of entries) {
+    if (budget.count >= budget.limit) return;
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name)) continue;
       if (entry.name.startsWith('.') && entry.name !== '.claude') continue;
-      yield* walk(full, depth + 1);
+      yield* walk(full, depth + 1, budget);
       continue;
     }
     if (!entry.isFile()) continue;
     const ext = extname(entry.name).toLowerCase();
-    if (TEXT_EXTENSIONS.has(ext)) yield full;
+    if (TEXT_EXTENSIONS.has(ext)) {
+      budget.count += 1;
+      yield full;
+    }
   }
 }
 

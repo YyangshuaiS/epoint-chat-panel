@@ -144,7 +144,13 @@ export class Syncer {
     // 增量：先补「本地最新之后」的新消息
     if (localNewest > 0) {
       added += await this.fetchDownward({ type, targetId, id, since: localNewest });
-      cursor = localNewest;
+    }
+
+    // 历史续拉：若上次没拉完（complete=0），从已加载的最早时间继续向上，而不是每次重头翻
+    if (state && !Number(state.complete) && Number(state.oldest_loaded) > 0) {
+      cursor = Number(state.oldest_loaded);
+    } else {
+      cursor = localNewest || 0;
     }
 
     while (hasMore && pages < maxPages) {
@@ -253,7 +259,8 @@ export class Syncer {
           message.text,
           message.sentTime,
           1,
-          JSON.stringify(message.raw)
+          // 原始 JSON 只用于回溯，超大消息截断存储，避免单条撑大数据库
+          truncateJson(JSON.stringify(message.raw))
         );
         if (changes && (changes.changes || changes.changes === 0 ? changes.changes : 0) > 0) inserted += 1;
       }
@@ -276,6 +283,18 @@ export class Syncer {
    * 3. 两类结果都写回 profiles 与 messages.sender_name。
    */
   async enrichNames() {
+    // 0) 先拿到自己的显示名，供「群聊 @我」规则使用
+    const myUserId = this.myUserId();
+    if (myUserId && !this.store.get("SELECT value FROM settings WHERE key = 'selfName'")) {
+      try {
+        const items = await this.bridge.profiles([{ conversationType: 1, targetId: myUserId }]);
+        const me = (items || [])[0];
+        if (me && me.name) this.setSetting('selfName', String(me.name));
+      } catch {
+        /* 取不到自己的名字不影响补全 */
+      }
+    }
+
     // 1) 私聊：用会话标题补
     this.store.run(
       `UPDATE messages SET sender_name = (
@@ -284,7 +303,7 @@ export class Syncer {
          LIMIT 1)
        WHERE direction <> 1 AND sent_time > ?
          AND EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_type = 1 AND c.target_id = messages.sender_id AND c.title <> '')
-         AND (sender_name IS NULL OR sender_name = '' OR LENGTH(sender_name) <= 8)`,
+         AND (sender_name IS NULL OR sender_name = '' OR sender_name = substr(sender_id, 1, 8))`,
       Date.now() - 60 * 24 * 3600 * 1000
     );
 
@@ -293,10 +312,8 @@ export class Syncer {
       `SELECT DISTINCT m.sender_id AS senderId
        FROM messages m
        WHERE m.sender_id <> '' AND m.direction <> 1
-         AND (m.sender_name IS NULL OR m.sender_name = '' OR LENGTH(m.sender_name) <= 8)
-         AND m.sent_time > ?
-       LIMIT 300`,
-      Date.now() - 30 * 24 * 3600 * 1000
+         AND (m.sender_name IS NULL OR m.sender_name = '' OR m.sender_name = substr(m.sender_id, 1, 8))
+       LIMIT 600`
     );
     const unknown = rows
       .map((row) => row.senderId)
@@ -336,7 +353,7 @@ export class Syncer {
     this.store.run(
       `UPDATE messages SET sender_name = (
          SELECT p.name FROM profiles p WHERE p.target_id = messages.sender_id LIMIT 1)
-       WHERE direction <> 1 AND (sender_name IS NULL OR sender_name = '' OR LENGTH(sender_name) <= 8)
+       WHERE direction <> 1 AND (sender_name IS NULL OR sender_name = '' OR sender_name = substr(sender_id, 1, 8))
          AND EXISTS (SELECT 1 FROM profiles p WHERE p.target_id = messages.sender_id AND p.name <> '')`
     );
     return { resolved };
@@ -358,4 +375,13 @@ export class Syncer {
 
 function total(list) {
   return Array.isArray(list) ? list.length : 0;
+}
+
+const MAX_RAW_JSON = 8192;
+
+/** 原始 JSON 超过上限时截断（content_text 已保留正文，这里只做回溯兜底）。 */
+function truncateJson(json) {
+  if (!json) return null;
+  if (json.length <= MAX_RAW_JSON) return json;
+  return `${json.slice(0, MAX_RAW_JSON)}\n…（已截断，原长 ${json.length} 字符）`;
 }

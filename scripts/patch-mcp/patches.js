@@ -8,7 +8,7 @@
 
 export const TOOL_DEFINITION = `        {
             name: 'send_message',
-            description: '向指定会话发送一条文本消息。仅允许发送到白名单会话；会在正文末尾自动追加 AI 标注。仅在用户明确要求回复某个会话时使用。',
+            description: '向指定会话发送一条文本消息。发送白名单（设置项 mcpSendAllowlist）为空时不限制，配置后只允许白名单内会话；正文末尾会自动追加 AI 标注。仅在用户明确要求回复某个会话时使用。',
             inputSchema: {
                 type: 'object',
                 properties: {
@@ -46,6 +46,11 @@ async function executeSendMessage(args) {
     }
     if (body.length > 2000) {
         throw new Error('text 超过 2000 字');
+    }
+    // 发送白名单：mcpSendAllowlist 为空时不限制，配置后严格匹配
+    const { isSendAllowed } = require('./mcp-allowlist');
+    if (typeof isSendAllowed === 'function' && !isSendAllowed(conversationType, targetId)) {
+        throw new Error('TARGET_NOT_ALLOWED: 目标会话不在 mcpSendAllowlist 内');
     }
     writeLog(INFO, \`发送消息：conversationType=\${conversationType}, targetId=\${targetId}, len=\${body.length}\`);
     return ipcCall('mcp:send-message', {
@@ -107,7 +112,7 @@ function sendMessageFromSDK(params) {
             return;
         }
         let body = String(text || '').trim();
-        if (markAi !== false) {
+        if (markAi !== false && body.indexOf('本消息由 AI 助手代发') === -1) {
             body = body + '\\n\\n—— 本消息由 AI 助手代发';
         }
         let message;
@@ -191,6 +196,7 @@ export const PATCHES = [
   {
     file: '/src/modules/mcp/mcp-tools.js',
     applied: (text) => text.includes("name: 'send_message'") && text.includes('mcp:send-message'),
+    upgraded: (text) => text.includes('isSendAllowed(conversationType, targetId)'),
     edits: [
       { name: '工具定义', find: '    ];\n}\n\n/**\n * 执行 MCP 工具', before: TOOL_DEFINITION },
       { name: '执行分支', find: "        case 'search_contacts':\n            return executeSearchContacts(args);\n", after: EXECUTE_CASE },
@@ -202,6 +208,7 @@ export const PATCHES = [
   {
     file: '/src/modules/mcp/mcp.render.js',
     applied: (text) => text.includes('mcp:send-message') && text.includes('sendMessageFromSDK'),
+    upgraded: (text) => text.includes("indexOf('本消息由 AI 助手代发') === -1"),
     edits: [
       { name: 'IPC 监听', find: CONTACT_REPLY_BLOCK, after: `\n${RENDER_HANDLER}` },
       { name: '发送实现', find: 'function getProfileFromSDK(params) {', before: RENDER_FUNCTION },

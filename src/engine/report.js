@@ -162,8 +162,10 @@ export class ReportEngine {
       }))
       .filter((item) => item.title && item.content);
 
-    if (!cleaned.length) return fallbackItems(rows, perDay);
-    return mergeToRange(cleaned, perDay);
+    // 溯源：把当天参与的消息 uid 挂到每条任务上，便于审计回溯
+    const sources = rows.map((row) => row.uid).filter(Boolean).slice(0, 100);
+    const finalItems = cleaned.length ? mergeToRange(cleaned, perDay) : fallbackItems(rows, perDay);
+    return finalItems.map((item) => ({ ...item, sources }));
   }
 
   nextVersion(fromDate, toDate) {
@@ -343,15 +345,19 @@ function mergeToRange(items, perDay) {
     });
     return head;
   }
-  if (items.length < min && items.length > 0) {
-    // 相近事项合并成一条
-    const merged = {
-      title: items[0].title,
-      content: items.map((item) => item.content).join(' ').slice(0, 300)
-    };
-    return [merged, ...items.slice(1)];
+  if (items.length > min) return items;
+  if (items.length <= 1) return items;
+  // 条数不足：保留前 min-1 条，把剩下的合并进最后一条，避免总条数不增反降
+  const keepCount = Math.max(1, min - 1);
+  const keep = items.slice(0, keepCount);
+  const rest = items.slice(keepCount);
+  if (rest.length) {
+    keep.push({
+      title: rest[0].title,
+      content: rest.map((item) => item.content).join(' ').slice(0, 300)
+    });
   }
-  return items;
+  return keep;
 }
 
 function normalizeDate(value) {

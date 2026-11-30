@@ -41,6 +41,7 @@ export class TodoEngine {
     const errors = [];
     try {
       const myUserId = this.syncer ? this.syncer.myUserId() : '';
+      const selfNames = this.selfNames(myUserId);
       const suppressions = this.store.all('SELECT * FROM todo_suppressions');
       const conversations = this.store.all(
         `SELECT * FROM conversations
@@ -65,7 +66,7 @@ export class TodoEngine {
             unread: conversation.unread
           },
           messages,
-          context: { myUserId, now: Date.now() }
+          context: { myUserId, selfNames, now: Date.now() }
         });
         if (!hit) continue;
         if (isSystemSender(hit.lastMessage.senderId, hit.lastMessage.senderName)) continue;
@@ -109,6 +110,17 @@ export class TodoEngine {
     }
   }
 
+  /** 自己在群里的显示名（用于识别「@我」），来自 settings/selfName 或同步时写入的 profiles。 */
+  selfNames(myUserId) {
+    const names = new Set();
+    if (!myUserId) return [];
+    const saved = this.store.get("SELECT value FROM settings WHERE key = 'selfName'");
+    if (saved && saved.value) names.add(saved.value);
+    const profile = this.store.get('SELECT name FROM profiles WHERE target_id = ?', myUserId);
+    if (profile && profile.name) names.add(profile.name);
+    return [...names].filter(Boolean);
+  }
+
   /** LLM 精炼：分批提交候选，解析结果并落库。 */
   async refine(screened, runId, errors) {
     let created = 0;
@@ -134,7 +146,10 @@ export class TodoEngine {
         }));
       }
       for (const result of results) {
-        const index = Number.isInteger(result._index) ? result._index : results.indexOf(result);
+        // 模型必须回传 index；缺失或越界时丢弃，避免张冠李戴
+        const rawIndex = result && result.index !== undefined ? result.index : result && result._index;
+        const index = Number(rawIndex);
+        if (!Number.isInteger(index) || index < 0 || index >= batch.length) continue;
         const item = batch[index];
         if (!item || result.actionable === false) continue;
         if (Number(result.confidence || 0) < 0.25) continue;

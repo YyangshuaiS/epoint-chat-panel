@@ -138,7 +138,13 @@ export function createApi(deps) {
     async getSettings() {
       return {
         config: publicConfig(config),
-        projects: config.projects,
+        // 面板只需要项目名称与匹配规则，本机绝对路径不外泄
+        projects: (config.projects || []).map((project) => ({
+          id: project.id,
+          name: project.name,
+          aliases: project.aliases,
+          keywords: project.keywords
+        })),
         templates: config.followupTemplates,
         sensitiveWords: config.sensitiveWords
       };
@@ -146,11 +152,24 @@ export function createApi(deps) {
 
     async updateSensitiveWords(args) {
       const words = Array.isArray(args && args.words) ? args.words : [];
+      if (!words.length) {
+        throw new Error('敏感词不能为空：清空会让自动发送失去保护');
+      }
       config.sensitiveWords = words;
       store.run(
         'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
         'sensitiveWords',
         JSON.stringify(words)
+      );
+      store.run(
+        'INSERT INTO audit (id, action, target, payload, result, operator, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        'settings.sensitiveWords',
+        'config',
+        JSON.stringify({ count: words.length }),
+        'ok',
+        'user',
+        Date.now()
       );
       return { ok: true, words };
     },

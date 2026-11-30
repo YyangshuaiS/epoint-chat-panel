@@ -117,28 +117,44 @@ export class Sender {
     }
 
     try {
+      // 标注由 Host 统一追加，客户端侧不再重复追加（markAi:false）
+      const finalText = body.includes('本消息由 AI 助手代发') ? body : `${body}\n\n—— 本消息由 AI 助手代发`;
       const response = await this.bridge.sendMessage({
         conversationType: Number(conversationType),
         targetId: String(targetId),
-        text: body,
-        markAi: true,
+        text: finalText,
+        markAi: false,
         idempotencyKey
       });
       if (response && response.ok === false) {
         this.audit('send.fail', idempotencyKey, { kind, conversationId, code: response.code, message: response.message }, 'fail');
         return { ok: false, code: response.code || 'SEND_FAILED', message: response.message || '发送失败' };
       }
+      // 客户端回调里可能还取不到 messageUId，回查一次历史补齐（审计需要可回查的 id）
+      let messageUid = (response && response.messageUId) || '';
+      let messageId = (response && response.messageId) || 0;
+      if (!messageUid) {
+        try {
+          const resolved = await this.resolveSentMessage({ conversationType, targetId, text: body });
+          if (resolved) {
+            messageUid = resolved.uid;
+            messageId = messageId || resolved.messageId;
+          }
+        } catch {
+          /* 回查失败不影响发送结果 */
+        }
+      }
       this.audit('send.ok', idempotencyKey, {
         kind,
         conversationId,
-        messageUId: response && response.messageUId,
-        messageId: response && response.messageId,
+        messageUId: messageUid,
+        messageId,
         template: kind === 'auto' ? refId : undefined
       }, 'ok');
       return {
         ok: true,
-        messageUId: (response && response.messageUId) || '',
-        messageId: (response && response.messageId) || 0,
+        messageUId: messageUid,
+        messageId,
         sentTime: (response && response.sentTime) || Date.now()
       };
     } catch (error) {
@@ -146,6 +162,27 @@ export class Sender {
       this.audit('send.fail', idempotencyKey, { kind, conversationId, message }, 'fail');
       return { ok: false, code: 'SEND_FAILED', message };
     }
+  }
+
+  /** 发送后回查该会话最新一条我方消息，拿到 messageUId。 */
+  async resolveSentMessage({ conversationType, targetId, text }) {
+    const page = await this.bridge.history({
+      conversationType: Number(conversationType),
+      targetId: String(targetId),
+      timestamp: 0,
+      count: 5,
+      before: true
+    });
+    const head = String(text || '').slice(0, 24);
+    for (const raw of page.list || []) {
+      if (Number(raw.messageDirection) !== 1) continue;
+      const content = raw.content && (raw.content.content || raw.content.text);
+      if (content && String(content).includes(head)) {
+        return { uid: String(raw.messageUId || ''), messageId: Number(raw.messageId || 0) };
+      }
+    }
+    const latest = (page.list || []).find((raw) => Number(raw.messageDirection) === 1);
+    return latest ? { uid: String(latest.messageUId || ''), messageId: Number(latest.messageId || 0) } : null;
   }
 
   /** 自动发送频次状态。 */

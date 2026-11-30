@@ -163,6 +163,11 @@ const MIGRATIONS = [
     complete INTEGER DEFAULT 0,
     updated_at INTEGER DEFAULT 0
   );
+  `,
+  /* v2 —— 超大原始 JSON 截断，控制单库体积 */ `
+  UPDATE messages
+  SET raw_json = substr(raw_json, 1, 8192) || char(10) || '…（已截断）'
+  WHERE raw_json IS NOT NULL AND LENGTH(raw_json) > 8192;
   `
 ];
 

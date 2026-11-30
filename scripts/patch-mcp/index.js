@@ -15,6 +15,7 @@ import { readAsar, writeAsar, readText, backupAsar, listBackups, exists } from '
 import { PATCHES, applyEdit } from './patches.js';
 import { detectClient, inspectClientRunning, stopClient } from './client-detect.js';
 import { renameSync, unlinkSync, copyFileSync } from 'node:fs';
+import { validateAsar } from './validate.js';
 
 /**
  * 统一换行：锚点统一用 \n 书写，源码可能是 CRLF。
@@ -52,7 +53,9 @@ function statusOf(client) {
       continue;
     }
     const text = readText(asar, entry);
-    result.push({ file: patch.file, state: patch.applied(text) ? 'applied' : 'pending', detail: '' });
+    const applied = patch.applied(text);
+    const upgraded = applied && patch.upgraded ? patch.upgraded(text) : true;
+    result.push({ file: patch.file, state: applied ? 'applied' : 'pending', upgrade: applied && !upgraded, detail: '' });
   }
   return { client, result, entries: asar.entries.length };
 }
@@ -71,7 +74,7 @@ async function commandStatus() {
   for (const item of result) {
     const mark = item.state === 'applied' ? '✓' : '✗';
     if (item.state !== 'applied') allApplied = false;
-    console.log(`${mark} ${item.file} — ${item.state === 'applied' ? '已打补丁' : item.state === 'missing' ? item.detail : '未打补丁'}`);
+    console.log(`${mark} ${item.file} — ${item.state === 'applied' ? (item.upgrade ? '已打补丁（可升级到带发送白名单的版本）' : '已打补丁') : item.state === 'missing' ? item.detail : '未打补丁'}`);
   }
   console.log('');
   console.log(allApplied ? '结论：发送补丁已就绪，面板可以直接发送消息。' : '结论：还需要运行 apply.js 打补丁。');
@@ -81,7 +84,7 @@ async function commandStatus() {
 async function commandApply(flags) {
   const client = pickClient();
   const running = await inspectClientRunning();
-  if (running.running) {
+  if (running.running && !flags.dryRun) {
     if (!flags.force) {
       console.error(`\n客户端正在运行（${running.pids.length ? 'PID ' + running.pids.join(',') : 'MCP 端口占用'}）`);
       const answer = process.env.EPOINT_PATCH_AUTO_KILL === '1';
@@ -158,11 +161,32 @@ async function commandApply(flags) {
       if (!entry) throw new Error(`打包后缺少 ${patch.file}`);
       if (!patch.applied(readText(verify, entry))) throw new Error(`打包后 ${patch.file} 校验失败`);
     }
+    // 深度结构校验：边界、重叠、完整性、补丁标记
+    const validation = validateAsar(tempPath, {
+      expectEntries: asar.entries.length,
+      patchMarks: [
+        { file: '/src/modules/mcp/mcp-tools.js', marks: ["name: 'send_message'", 'mcp:send-message'] },
+        { file: '/src/modules/mcp/mcp.render.js', marks: ['sendMessageFromSDK', 'mcp:send-message'] },
+        { file: '/src/modules/mcp/mcp-allowlist.js', marks: ['isSendAllowed', 'mcpSendAllowlist'] }
+      ]
+    });
+    if (!validation.ok) {
+      throw new Error('打包结果结构校验失败：' + validation.errors.slice(0, 5).join('；'));
+    }
+    if (validation.warnings.length) {
+      console.log('结构校验提示：' + validation.warnings.join('；'));
+    }
   } catch (error) {
     if (exists(tempPath)) {
       try { unlinkSync(tempPath); } catch { /* 清理失败不掩盖原始错误 */ }
     }
     fail(error instanceof Error ? error.message : String(error));
+  }
+
+  if (flags.dryRun) {
+    console.log('\n[--dry-run] 结构校验通过，未替换客户端文件。');
+    console.log('临时文件：' + tempPath);
+    return;
   }
 
   // 等待文件句柄释放后再替换
@@ -251,6 +275,7 @@ const [command = 'status', ...rest] = process.argv.slice(2);
 const flags = {
   force: rest.includes('--force'),
   noBackup: rest.includes('--no-backup'),
+  dryRun: rest.includes('--dry-run'),
   list: rest.includes('--list')
 };
 

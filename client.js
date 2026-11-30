@@ -34,12 +34,22 @@ window.__ModuleLoader__.load({
     async function call(op, args) {
       const response = await fetch(API, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'x-epoint-panel': '1' },
         body: JSON.stringify({ op, args: args || {} })
       });
       const payload = await response.json().catch(() => ({ ok: false, error: '响应不是 JSON' }));
       if (!payload || payload.ok !== true) throw new Error((payload && payload.error) || '请求失败');
       return payload.data;
+    }
+
+    /** 带序号防竞态：只接受最后一次发起的结果。 */
+    function createLatestGuard() {
+      let seq = 0;
+      return () => {
+        seq += 1;
+        const mine = seq;
+        return () => mine === seq;
+      };
     }
 
     // ---------- 小工具 ----------
@@ -168,6 +178,8 @@ window.__ModuleLoader__.load({
       const [messages, setMessages] = useState([]);
       const [error, setError] = useState('');
       const [busy, setBusy] = useState(false);
+      const guardRef = useRef(null);
+      if (!guardRef.current) guardRef.current = createLatestGuard();
       const projects = (props.config && props.config.projects) || [];
 
       const rangeMs = useCallback(() => ({
@@ -176,6 +188,7 @@ window.__ModuleLoader__.load({
       }), [from, to]);
 
       const load = useCallback(async () => {
+        const accept = guardRef.current();
         setBusy(true);
         setError('');
         try {
@@ -188,6 +201,7 @@ window.__ModuleLoader__.load({
             keyword: keyword.trim() || undefined,
             onlyMine
           });
+          if (!accept()) return;
           setCards(data || []);
         } catch (err) {
           setError(err instanceof Error ? err.message : String(err));
@@ -196,7 +210,10 @@ window.__ModuleLoader__.load({
         }
       }, [rangeMs, type, project, keyword, onlyMine]);
 
-      useEffect(() => { load(); }, [load]);
+      useEffect(() => {
+        const timer = setTimeout(() => { load(); }, keyword ? 400 : 0);
+        return () => clearTimeout(timer);
+      }, [load]);
 
       const applyPreset = (key) => {
         setPreset(key);
@@ -234,7 +251,7 @@ window.__ModuleLoader__.load({
         setBusy(true);
         setError('');
         try {
-          const result = await call('generateReport', { from, to, perDay: props.config && props.config.perDayTasks, includeWeekend: false });
+          const result = await call('generateReport', { from, to, perDay: (props.config && props.config.config && props.config.config.perDayTasks) || undefined, includeWeekend: false });
           props.onReportGenerated(result);
           props.onTab('report');
         } catch (err) {
@@ -342,11 +359,15 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false);
       const [suppressions, setSuppressions] = useState([]);
       const [showSupp, setShowSupp] = useState(false);
+      const guardRef = useRef(null);
+      if (!guardRef.current) guardRef.current = createLatestGuard();
 
       const load = useCallback(async () => {
+        const accept = guardRef.current();
         setBusy(true);
         try {
           const data = await call('listTodos', { status, priority });
+          if (!accept()) return;
           setItems(data || []);
           setError('');
         } catch (err) {
@@ -465,7 +486,7 @@ window.__ModuleLoader__.load({
       const [report, setReport] = useState(props.report || null);
       const [from, setFrom] = useState(today(-6));
       const [to, setTo] = useState(today(0));
-      const [perDay, setPerDay] = useState((props.config && props.config.perDayTasks) || 5);
+      const [perDay, setPerDay] = useState((props.config && props.config.config && props.config.config.perDayTasks) || 5);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState('');
       const [editing, setEditing] = useState(null);
@@ -727,28 +748,42 @@ window.__ModuleLoader__.load({
 
     // ---------- 设置 ----------
     function SettingsTab(props) {
-      const [words, setWords] = useState(((props.config && props.config.sensitiveWords) || []).join('、'));
+      const [words, setWords] = useState('');
       const [message, setMessage] = useState('');
+      const loaded = Boolean(props.config && Array.isArray(props.config.sensitiveWords));
+      // 配置是异步拉取的，拿到后再回填，避免用空值覆盖掉已有词表
+      useEffect(() => {
+        if (loaded) setWords(props.config.sensitiveWords.join('、'));
+      }, [loaded, props.config]);
       const save = async () => {
+        if (!loaded) {
+          setMessage('配置还没加载完，稍后再试');
+          return;
+        }
         try {
           const list = words.split(/[、,，\s]+/).map((word) => word.trim()).filter(Boolean);
+          if (!list.length) {
+            setMessage('敏感词不能为空：清空会让自动发送失去保护');
+            return;
+          }
           await call('updateSensitiveWords', { words: list });
           setMessage(`已保存 ${list.length} 个敏感词`);
         } catch (err) {
           setMessage(err instanceof Error ? err.message : String(err));
         }
       };
-      const config = props.config || {};
+      // getSettings 返回 { config, projects, templates, sensitiveWords }，运行参数在 config 下
+      const runtime = (props.config && props.config.config) || {};
       return h('div', null,
         h('div', { className: 'epcp-grid2' },
           h('div', { className: 'epcp-card' },
             h('div', { className: 'epcp-card-title' }, '运行配置'),
             h('div', { className: 'epcp-meta', style: { lineHeight: '1.9', marginTop: '6px' } },
-              h('div', null, `MCP 端口：${config.mcpPort}`),
-              h('div', null, `同步间隔：${config.syncIntervalSec} 秒`),
-              h('div', null, `扫描间隔：${config.scanIntervalSec} 秒`),
-              h('div', null, `每天任务条数：${config.perDayTasks}`),
-              h('div', null, `自动追问：${config.autoFollowup ? '开启' : '关闭'}（单会话每日 ≤${config.autoFollowupDailyLimit} 条）`)
+              h('div', null, `MCP 端口：${runtime.mcpPort}`),
+              h('div', null, `同步间隔：${runtime.syncIntervalSec} 秒`),
+              h('div', null, `扫描间隔：${runtime.scanIntervalSec} 秒`),
+              h('div', null, `每天任务条数：${runtime.perDayTasks}`),
+              h('div', null, `自动追问：${runtime.autoFollowup ? '开启' : '关闭'}（单会话每日 ≤${runtime.autoFollowupDailyLimit} 条）`)
             ),
             h('div', { className: 'epcp-note', style: { marginTop: '8px' } }, '改这些要编辑插件的 cordis.patch.yml 配置后重启会话')
           ),
@@ -773,7 +808,7 @@ window.__ModuleLoader__.load({
         ),
         h('div', { className: 'epcp-card', style: { marginTop: '10px' } },
           h('div', { className: 'epcp-card-title' }, '项目映射'),
-          ((config.projects) || []).map((project) =>
+          (((props.config && props.config.projects) || [])).map((project) =>
             h('div', { key: project.id, className: 'epcp-item' },
               h('div', { className: 'epcp-card-title' }, project.name),
               h('div', { className: 'epcp-meta' }, `别名：${(project.aliases || []).join('、')}`),

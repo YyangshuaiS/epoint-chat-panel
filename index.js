@@ -168,7 +168,11 @@ export function apply(ctx, rawConfig) {
         logger
       });
       return state;
-    })();
+    })().catch((error) => {
+      // 初始化失败（无 node:sqlite、磁盘满等）不应把后续请求永久钉死在 rejected 状态
+      ready = null;
+      throw error;
+    });
     return ready;
   }
 
@@ -233,10 +237,16 @@ export function apply(ctx, rawConfig) {
       if (req.method !== 'POST') {
         return writeJson(res, 405, { ok: false, error: '只接受 POST' });
       }
-      // 只接受本机来源
+      // 只接受本机浏览器的同源请求；本机脚本调试需显式带 x-epoint-panel 头
       const origin = req.headers.origin;
-      if (origin && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(origin)) {
-        return writeJson(res, 403, { ok: false, error: '拒绝跨站请求' });
+      const loopback = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
+      const hasPanelHeader = req.headers['x-epoint-panel'] === '1';
+      if (origin) {
+        if (!loopback.test(origin)) {
+          return writeJson(res, 403, { ok: false, error: '拒绝跨站请求' });
+        }
+      } else if (!hasPanelHeader) {
+        return writeJson(res, 403, { ok: false, error: '拒绝未标识来源的请求' });
       }
       const raw = await readBody(req, 2 * 1024 * 1024);
       let payload = {};
