@@ -13,21 +13,38 @@ window.__ModuleLoader__.load({
 
     const API = '/epoint-chat-panel/api';
 
-    // ---------- 跨组件共享的打开状态 ----------
-    let openValue = false;
-    const openListeners = new Set();
-    function setOpen(next) {
-      openValue = next;
-      for (const listener of openListeners) listener(next);
+    // ---------- 主面板导航 ----------
+    // 面板注册到 main 槽位（key = PANEL_ID），通过 layout.selectPanel 切换，
+    // 不再以浮层形式盖在当前界面上。
+    const PANEL_ID = 'epoint-chat-panel';
+    let layoutRef = null;
+    let pluginCtx = null;
+    function resolveLayout(ctx) {
+      if (ctx) pluginCtx = ctx;
+      const source = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx : null;
+      if (!source) return layoutRef;
+      try {
+        layoutRef = source.get('layout') || layoutRef;
+      } catch {
+        /* 服务尚未就绪，下次再取 */
+      }
+      return layoutRef;
     }
-    function useOpen() {
-      const [value, setValue] = useState(openValue);
-      useEffect(() => {
-        const listener = (next) => setValue(next);
-        openListeners.add(listener);
-        return () => openListeners.delete(listener);
-      }, []);
-      return [value, setOpen];
+    function openPanel() {
+      resolveLayout();
+      try {
+        if (layoutRef && typeof layoutRef.selectPanel === 'function') layoutRef.selectPanel(PANEL_ID);
+      } catch (error) {
+        console.error('[epoint-chat-panel] 打开面板失败', error);
+      }
+    }
+    function closePanel() {
+      resolveLayout();
+      try {
+        if (layoutRef && typeof layoutRef.selectPanel === 'function') layoutRef.selectPanel(null);
+      } catch (error) {
+        console.error('[epoint-chat-panel] 关闭面板失败', error);
+      }
     }
 
     // ---------- API ----------
@@ -81,9 +98,13 @@ window.__ModuleLoader__.load({
 .epcp-entry:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
 .epcp-entry-dot{width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-state-success-primary)}
 .epcp-glyph{width:16px;height:16px;display:block}
-.epcp-layer{position:fixed;inset:0;z-index:60;display:flex;justify-content:flex-end;pointer-events:none}
-.epcp-backdrop{position:absolute;inset:0;background:rgba(0,0,0,.28);pointer-events:auto}
-.epcp-panel{position:relative;width:min(1180px,94vw);height:100%;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);border-left:1px solid var(--dsw-alias-border-l1);pointer-events:auto;font-size:13px;box-shadow:-8px 0 32px rgba(0,0,0,.18)}
+.epcp-page{height:100%;width:100%;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-size:13px;overflow:hidden}
+.epcp-pageInner{height:100%;min-height:0;display:flex;flex-direction:column}
+.epcp-nav{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;font-size:12px;font-family:inherit}
+.epcp-nav:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
+.epcp-menuRow{display:flex;align-items:center;gap:8px;width:100%;height:32px;padding:0 10px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary);cursor:pointer;font-size:13px;font-family:inherit;text-align:left}
+.epcp-menuRow:hover{background:var(--dsw-alias-bg-layer-2)}
+.epcp-menuIcon{width:16px;height:16px;flex:0 0 auto;opacity:.85}
 .epcp-head{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid var(--dsw-alias-border-l1);flex:0 0 auto}
 .epcp-title{font-size:15px;font-weight:600;margin:0}
 .epcp-sub{color:var(--dsw-alias-label-tertiary);font-size:12px}
@@ -890,7 +911,6 @@ window.__ModuleLoader__.load({
     ];
 
     function Panel() {
-      const [open, setOpenState] = useOpen();
       const [tab, setTab] = useState('digest');
       const [status, setStatus] = useState(null);
       const [config, setConfig] = useState(null);
@@ -908,21 +928,19 @@ window.__ModuleLoader__.load({
       }, []);
 
       useEffect(() => {
-        if (!open) return;
         call('getSettings').then(setConfig).catch(() => {});
         loadStatus();
         const timer = setInterval(loadStatus, 20000);
         return () => clearInterval(timer);
-      }, [open, loadStatus]);
+      }, [loadStatus]);
 
       useEffect(() => {
-        if (!open) return;
         const onKey = (event) => {
-          if (event.key === 'Escape') setOpenState(false);
+          if (event.key === 'Escape') closePanel();
         };
         document.addEventListener('keydown', onKey);
         return () => document.removeEventListener('keydown', onKey);
-      }, [open]);
+      }, []);
 
       const syncNow = async () => {
         setBusy(true);
@@ -958,15 +976,12 @@ window.__ModuleLoader__.load({
         }
       };
 
-      if (!open) return null;
-
       const bridgeOk = Boolean(status && status.bridge && status.bridge.ok);
       const patch = status && status.patch ? status.patch : null;
 
-      return h('div', { className: 'epcp-layer' },
+      return h('div', { className: 'epcp-page' },
         h('style', null, styles),
-        h('div', { className: 'epcp-backdrop', onClick: () => setOpenState(false) }),
-        h('div', { className: 'epcp-panel', role: 'dialog', 'aria-label': '新点通讯面板' },
+        h('div', { className: 'epcp-pageInner' },
           h('div', { className: 'epcp-head' },
             h('div', null,
               h('h2', { className: 'epcp-title' }, '新点通讯面板'),
@@ -979,7 +994,7 @@ window.__ModuleLoader__.load({
             ),
             h(Btn, { onClick: syncNow, disabled: busy }, busy ? '同步中…' : '立即同步'),
             h(Btn, { onClick: loadStatus }, '刷新'),
-            h(Btn, { onClick: () => setOpenState(false) }, '关闭')
+            h(Btn, { onClick: closePanel }, '返回对话')
           ),
           h('div', { className: 'epcp-tabs' },
             TABS.map((item) => h('button', {
@@ -1015,16 +1030,32 @@ window.__ModuleLoader__.load({
       );
     }
 
-    // ---------- 侧边栏入口 ----------
-    function EntryButton(props) {
-      const [, setOpenState] = useOpen();
-      const wide = props && props.wide;
+    // ---------- 侧边栏「更多」菜单入口 ----------
+    function PanellistEntry() {
+      const icon = h('svg', { className: 'epcp-menuIcon', viewBox: '0 0 36 36', 'aria-hidden': true },
+        h('path', {
+          d: 'M9.5 7.5h17a3.5 3.5 0 0 1 3.5 3.5v10a3.5 3.5 0 0 1-3.5 3.5H15l-5 4.2v-4.2h-.5A3.5 3.5 0 0 1 6 21V11a3.5 3.5 0 0 1 3.5-3.5Z',
+          fill: 'currentColor',
+          opacity: 0.9
+        }),
+        h('path', { d: 'M11.5 13.2h13', stroke: 'var(--dsw-alias-bg-base)', strokeWidth: 1.8, strokeLinecap: 'round' })
+      );
       return h('button', {
         type: 'button',
-        className: 'epcp-entry',
+        className: 'epcp-menuRow',
+        title: '打开新点通讯面板',
+        onClick: openPanel
+      }, icon, h('span', null, '通讯面板'));
+    }
+
+    // ---------- 左上角入口 ----------
+    function HeaderEntry() {
+      return h('button', {
+        type: 'button',
+        className: 'epcp-nav',
         title: '打开新点通讯面板',
         'aria-label': '打开新点通讯面板',
-        onClick: () => setOpenState(true)
+        onClick: openPanel
       },
         h('svg', { className: 'epcp-glyph', viewBox: '0 0 36 36', 'aria-hidden': true },
           h('path', {
@@ -1034,28 +1065,27 @@ window.__ModuleLoader__.load({
           }),
           h('path', { d: 'M11.5 13.2h13', stroke: 'var(--dsw-alias-bg-base)', strokeWidth: 1.8, strokeLinecap: 'round' })
         ),
-        wide ? h('span', null, '通讯') : null
+        h('span', null, '通讯')
       );
     }
 
     return {
       inject: ['slots'],
       apply(ctx) {
-        ctx.slots.inject('sidebar.footer.action', () =>
-          ctx.slots.register(
-            {
-              name: 'sidebar.footer.action',
-              id: 'epoint-chat-panel-entry',
-              order: 20,
-              label: () => '通讯'
-            },
-            EntryButton
-          )
+        resolveLayout(ctx);
+        // 主面板：点入口后整页显示（不再以浮层盖住当前界面）
+        ctx.slots.inject('main', () =>
+          ctx.slots.register({ name: 'main', key: PANEL_ID }, Panel)
         );
-        ctx.slots.inject('shell.overlay', () =>
+        // 左上角入口：对话标题前的全局导航位，没有会话时也在
+        ctx.slots.inject('conversation.header.leading', () =>
+          ctx.slots.register({ name: 'conversation.header.leading' }, HeaderEntry)
+        );
+        // 侧边栏导航区的「更多」菜单里加一行，点它切换到完整面板页
+        ctx.slots.inject('sidebar.panellist.actions', () =>
           ctx.slots.register(
-            { name: 'shell.overlay', id: 'epoint-chat-panel', order: 900 },
-            Panel
+            { name: 'sidebar.panellist.actions', id: 'epoint-chat-panel', order: 10, label: () => '通讯面板' },
+            PanellistEntry
           )
         );
       }
