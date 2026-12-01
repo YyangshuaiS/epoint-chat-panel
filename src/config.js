@@ -113,6 +113,10 @@ export const DEFAULT_CONFIG = {
   autoFollowup: true,
   autoFollowupDailyLimit: 3,
   autoFollowupCooldownMin: 30,
+  /** LLM 固定走官方 DeepSeek 账号，不跟随 DSH 默认的第三方套餐路由。 */
+  llmProvider: 'deepseek-account',
+  llmModel: 'deepseek-flash',
+  llmReasoningEffort: 'low',
   perDayTasks: 5,
   keepWeekend: false,
   projects: DEFAULT_PROJECTS,

@@ -26,6 +26,8 @@ node scripts/patch-mcp/revert.js          # 回滚
 # 自检（临时库 + mock 模型/客户端，不碰真实数据）
 node scripts/selftest-items.mjs   # 聚合 / 免打扰矩阵 / 时效 / 状态机
 node scripts/selftest-flow.mjs    # API 全链路 / 版本保护 / 发送语义
+node scripts/selftest-report.mjs  # 任务生成隔离 / 来源归因 / 导出
+node scripts/selftest-llm.mjs     # 官方 deepseek-account 固定路由
 
 # 旧待办保守合并（先预览，确认后再 --apply；默认不写库）
 node scripts/migrate-items.mjs
@@ -38,7 +40,7 @@ node scripts/migrate-items.mjs --apply
 2. **面板底色用 `--dsw-alias-bg-layer-1`**：装壁纸插件时 `--dsw-alias-bg-base` 在 body 上被置为 `transparent`，用它会透出壁纸。
 3. **Client 不能用 JSX**，也不能 `require('@deepseek-ai/dsh-client-ui-*')`；React 从 `require('react')` 取。手写 `h()`。
 4. **面板是 main 槽位的整页**，不是浮层：注册 `{ name:'main', key:'epoint-chat-panel' }`，用 `ctx.get('layout').selectPanel(key)` 切换，`null` 返回对话。
-5. **LLM 要压低推理档**：默认模型 reasoningEffort=max 会把 token 全用在推理上导致正文为空。`LlmHelper` 默认传 `low` 并在报错时回退不传。任务清单属于长输出，必须显式 `reasoningEffort:'none'`、`maxTokens:16000`；模型失败要直接报错且不写库，禁止退回“按会话/按人汇总”的假任务。
+5. **LLM 要压低推理档**：默认模型 reasoningEffort=max 会把 token 全用在推理上导致正文为空。`LlmHelper` 默认传 `low` 并在报错时回退不传。任务清单属于长输出，必须显式 `reasoningEffort:'none'`、`maxTokens:16000`；模型失败要直接报错且不写库，禁止退回“按会话/按人汇总”的假任务。插件模型路由固定在官方 `deepseek-account / deepseek-flash`，不跟随 DSH 默认的第三方套餐；改模型只改 `llmProvider` / `llmModel`，不要恢复成读默认选择。
 6. **改 asar 的补丁**：客户端运行时 `rename/unlink` 会 EBUSY（共享读锁），`apply.js` 已内置「原子 rename → 原地覆写」兜底；写回前会做结构校验（文件数/区间/完整性/标记）。
 7. **改 client.js 时的换行**：文件是 CRLF，脚本里按 `\n` 写的锚点必须先规范化，否则全部匹配失败。
 8. **不要用 `String.replace` 配模糊锚点**改大文件：`return {` 这类片段会命中错误位置把代码截断。用长锚点或按函数边界切。

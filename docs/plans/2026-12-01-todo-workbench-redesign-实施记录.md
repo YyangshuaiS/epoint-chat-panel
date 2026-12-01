@@ -118,7 +118,13 @@ node scripts/migrate-items.mjs --json     # 机器可读预览
 
 真实库执行结果：104 张活跃卡 → 12 组、合并 82 张、归档 3 张噪声卡，最终 **13 张待处理 + 6 张等待**；孤立 Case 2 个（历史遗留，指向已不存在的待办）。与设计估算（约 90 → 约 20 组）一致。
 
-### 2.9 分类、快捷忽略与任务来源（2026-12-01 补充）
+### 2.9 官方模型路由（2026-12-01 补充）
+
+- `LlmHelper` 不再无条件跟随 `agentDefaultModel`；插件配置固定 `llmProvider: deepseek-account`、`llmModel: deepseek-flash`，对应官方平台账号（issuer `https://platform.deepseek.com`），不会落到 commandcode 套餐。
+- 设置页「运行与连接」显示实际 provider/model 和「插件固定」状态，状态接口同步返回，便于确认没有走错路由。
+- 如需切回跟随 DSH 默认模型，把两个配置项置空；任务清单的无推理档和 16000 输出预算不随 provider 改变。
+
+### 2.10 分类、快捷忽略与任务来源（2026-12-01 补充）
 
 | 用户反馈 | 调整 | 位置 |
 |---|---|---|
@@ -169,6 +175,7 @@ node --check src/engine/rules.js
 node scripts/selftest-items.mjs   # 45 项通过
 node scripts/selftest-flow.mjs    # 24 项通过
 node scripts/selftest-report.mjs  # 21 项通过（生成逻辑隔离、参数、失败策略、来源归因与导出）
+node scripts/selftest-llm.mjs     # 9 项通过（官方 provider 固定路由）
 ```
 
 真实模型探测：用 2026-11-27 的真实消息按同版提示词、无推理档和 16000 输出预算调用 `deepseek-flash`，成功返回 5 条业务任务（如「处理上海交易推送异常」「处理代理端按钮显示异常」），不再触发按人汇总。

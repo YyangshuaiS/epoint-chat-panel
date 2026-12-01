@@ -27,12 +27,23 @@ export class LlmHelper {
   constructor(ctx, logger, options = {}) {
     this.ctx = ctx;
     this.logger = logger;
+    /** 插件固定路由：默认官方 DeepSeek，不跟随 DSH 当前的第三方套餐选择。 */
+    this.preferredProvider = String(options.provider || '').trim();
+    this.preferredModel = String(options.model || '').trim();
     /** 结构化任务用低推理档，避免正文被推理吃光。 */
     this.preferredEffort = options.reasoningEffort || 'low';
   }
 
-  /** 解析当前默认模型。 */
+  /** 解析当前模型；配置了官方 provider/model 时优先使用固定路由。 */
   selection() {
+    if (this.preferredProvider && this.preferredModel) {
+      return {
+        provider: this.preferredProvider,
+        model: this.preferredModel,
+        reasoningEffort: this.preferredEffort,
+        pinned: true
+      };
+    }
     const service = this.ctx.get ? this.ctx.get('agentDefaultModel') : undefined;
     if (!service || typeof service.currentSelection !== 'function') {
       return null;
@@ -43,7 +54,7 @@ export class LlmHelper {
       const provider = selection.provider || selection.providerId || (selection.route && selection.route.provider);
       const model = selection.model || selection.modelId || (selection.route && selection.route.model);
       if (!provider || !model) return null;
-      return { provider, model, reasoningEffort: selection.reasoningEffort };
+      return { provider, model, reasoningEffort: selection.reasoningEffort, pinned: false };
     } catch (error) {
       this.logger.warn(`读取默认模型失败：${error instanceof Error ? error.message : String(error)}`);
       return null;

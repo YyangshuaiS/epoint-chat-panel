@@ -27,6 +27,7 @@ export function createApi(deps) {
   const handlers = {
     async status() {
       const bridge = await deps.bridge.ping();
+      const selection = llm.selection();
       return {
         bridge,
         patch: await patchStatus(),
@@ -34,7 +35,12 @@ export function createApi(deps) {
         msgCount: syncer.messageCount(),
         lastSyncAt: syncer.lastSyncAt,
         myUserId: syncer.myUserId(),
-        llm: { available: llm.available() },
+        llm: {
+          available: llm.available(),
+          provider: selection ? selection.provider : '',
+          model: selection ? selection.model : '',
+          pinned: Boolean(selection && selection.pinned)
+        },
         queue: items ? items.queueStats() : { queued: 0, ready: 0, failed: 0 },
         counts: todo.counts(),
         scheduling: { running: Boolean(todo.running) },

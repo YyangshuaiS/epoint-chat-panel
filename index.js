@@ -193,7 +193,11 @@ export function apply(ctx, rawConfig) {
 
       const bridge = new McpBridge(config, resolvePaths);
       state.bridge = bridge;
-      const llm = new LlmHelper(ctx, logger);
+      const llm = new LlmHelper(ctx, logger, {
+        provider: config.llmProvider,
+        model: config.llmModel,
+        reasoningEffort: config.llmReasoningEffort
+      });
       state.llm = llm;
       const syncer = new Syncer({
         bridge,

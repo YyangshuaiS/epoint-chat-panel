@@ -34,12 +34,12 @@
    详见 [scripts/patch-mcp/README.md](scripts/patch-mcp/README.md)。
 3. **确认数据目录**：聊天数据写入 `$DSH_HOME/epoint-chat-panel/panel.db`（默认 `~/.dsh/epoint-chat-panel/panel.db`），可用环境变量 `EPOINT_CHAT_PANEL_DB` 覆盖。
 
-插件配置写在 `cordis.patch.yml` 的 `config` 里：MCP 端口、同步/扫描间隔、每天任务条数、自动追问开关与上限等。
+插件配置写在 `cordis.patch.yml` 的 `config` 里：MCP 端口、同步/扫描间隔、每天任务条数、自动追问开关与上限等。模型默认固定为官方 DeepSeek 账号 `deepseek-account / deepseek-flash`，不跟随 DSH 当前的第三方套餐默认路由；如需改回跟随默认模型，把 `llmProvider` 和 `llmModel` 置空。
 
 ## 数据流向（务必了解）
 
 - 聊天原文**只写入本机 SQLite（`$DSH_HOME/epoint-chat-panel/panel.db`）**，不同步到任何服务器；导出手动触发。
-- 但下面三个动作会把**相关消息原文**发送给 DSH 配置的模型提供商：事项分析（只带当前消息与会话内少量上下文）、任务清单生成、办理草稿。这是功能本身的代价；如果消息里有不便外发的客户名、金额或编号，请先在设置页维护敏感词，或避免对相关会话使用这些功能。
+- 但下面三个动作会把**相关消息原文**发送给插件固定的官方 DeepSeek API：事项分析（只带当前消息与会话内少量上下文）、任务清单生成、办理草稿。这是功能本身的代价；如果消息里有不便外发的客户名、金额或编号，请先在设置页维护敏感词，或避免对相关会话使用这些功能。
 - 发送走本机 EpointMsg 客户端，正文强制带「—— 本消息由 AI 助手代发」。
 - 自动追问只在「办理工作台」点【改为追问】时触发：仅同事会话、命中固定模板、频率未超限、正文不含敏感词时才会真正发出；其余情况都会拒绝并给出原因（可在审计页查看 `send.auto.skipped`）。
 - 客户端离线时面板仍可浏览本地库，发送会失败并给出原因。

@@ -62,6 +62,14 @@
 
 **Step 6:** 重跑任务清单自检，确认页面数据与三种导出一致。
 
+### Task 4.1: 固定官方 DeepSeek 路由
+
+**Step 1:** `LlmHelper` 增加 `provider/model` 固定配置，优先于 `agentDefaultModel`；`index.js` 从插件配置传入。
+
+**Step 2:** 默认配置和 `cordis.patch.yml` 固定 `deepseek-account / deepseek-flash`；设置页显示实际路由与「插件固定」状态。
+
+**Step 3:** 增加 `scripts/selftest-llm.mjs`，验证即使 DSH 默认是 commandcode，调用仍走官方 provider。
+
 ### Task 4: 重设计队列与任务表格
 
 **Files:**

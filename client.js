@@ -4107,6 +4107,7 @@ window.__ModuleLoader__.load({
                   { label: 'MCP 端口', value: String(runtime.mcpPort || '—') },
                   { label: '同步间隔', value: runtime.syncIntervalSec ? runtime.syncIntervalSec + ' 秒' : '—' },
                   { label: '扫描间隔', value: runtime.scanIntervalSec ? runtime.scanIntervalSec + ' 秒' : '—' },
+                  { label: '模型路由', value: llm.provider ? llm.provider + ' / ' + llm.model + (llm.pinned ? ' · 插件固定' : ' · 跟随默认') : '未选择' },
                   { label: '每天任务条数', value: String(runtime.perDayTasks || '—') },
                   { label: '自动追问', value: runtime.autoFollowup ? '开启 · 单会话每日 ≤' + (runtime.autoFollowupDailyLimit || 3) + ' 条' : '关闭' },
                   { label: '自动发送冷却', value: runtime.autoFollowupCooldownMin ? runtime.autoFollowupCooldownMin + ' 分钟' : '—' },
