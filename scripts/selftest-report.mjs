@@ -23,8 +23,11 @@ store.run(`INSERT INTO messages (message_uid, message_id, conversation_id, sende
 store.run(`INSERT INTO messages (message_uid, message_id, conversation_id, sender_id, sender_name, direction, content_text, sent_time)
   VALUES ('m-group', 2, '3_linyi', 'u_me', '我', 1, '电子件 SQL 已补充附件关联条件', ?)`, sentTime + 1000);
 
+const generationCalls = [];
 const llm = {
-  async completeJson({ system, prompt }) {
+  async completeJson(request) {
+    generationCalls.push({ ...request });
+    const { system, prompt } = request;
     if (String(system).includes('sourceMessageUids') || prompt.includes('"uid"')) {
       throw new Error('任务生成逻辑不应引入来源绑定');
     }
@@ -45,6 +48,8 @@ function check(name, actual, expected) {
 
 const generated = await report.generate({ from: day, to: day, perDay: 2, includeWeekend: true });
 check('每天生成两条任务', generated.items.length, 2);
+check('任务生成使用无推理档', generationCalls[0].reasoningEffort, 'none');
+check('任务生成有足够输出预算', generationCalls[0].maxTokens >= 16000, true);
 check('任务名称保持原生成逻辑', generated.items[0].title, '排查样式上传问题');
 check('工作内容保持原生成逻辑', generated.items[0].content, '核对页面样式与上传配置，明确下一步需要补充的信息。');
 check('私聊任务显示具体联系人', generated.items[0].sourceLabel, '私聊 · 黄钦');
@@ -81,6 +86,22 @@ store.run("INSERT INTO task_items (id, report_id, day, seq, title, content, sour
 const legacy = report.get(legacyId);
 check('旧版数组来源不冒充真实来源', legacy.items[0].sources, []);
 check('旧版清单提示重新生成', legacy.items[0].sourceLabel, '来源待核对（旧版清单）');
+
+const beforeFailure = store.get('SELECT COUNT(*) AS n FROM task_reports').n;
+const failingEngine = new ReportEngine({
+  store,
+  config: { perDayTasks: 2 },
+  llm: { async completeJson() { throw new Error('模型返回了空内容（max-tokens）'); } },
+  logger
+});
+let failureMessage = '';
+try {
+  await failingEngine.generate({ from: day, to: day, perDay: 2, includeWeekend: true });
+} catch (error) {
+  failureMessage = error instanceof Error ? error.message : String(error);
+}
+check('模型失败时明确报错', failureMessage.includes('生成') && failureMessage.includes('重试'), true);
+check('模型失败时不写入按人兜底清单', store.get('SELECT COUNT(*) AS n FROM task_reports').n, beforeFailure);
 
 console.log(`\n共 ${failures} 项失败`);
 store.close();

@@ -58,7 +58,9 @@
 
 **Step 4:** Excel/CSV 增加“来源”列，Markdown 每项追加来源，JSON 自然携带 sources/sourceLabel。
 
-**Step 5:** 重跑任务清单自检，确认页面数据与三种导出一致。
+**Step 5:** 任务生成显式使用 `reasoningEffort:'none'` 和 `maxTokens:16000`；模型失败或返回空任务时直接报错、不写库，禁止按会话/按人兜底。
+
+**Step 6:** 重跑任务清单自检，确认页面数据与三种导出一致。
 
 ### Task 4: 重设计队列与任务表格
 

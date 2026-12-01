@@ -132,6 +132,7 @@ node scripts/migrate-items.mjs --json     # 机器可读预览
 - 「忽略整个会话」仍使用确认弹窗并显式传 `scope='conversation'`，与快捷忽略分开。
 - 忽略规则页对单事项记录显示「事项标题 · 会话名」，不再直接显示 UUID；从规则页撤销会恢复对应事项。
 - 来源只做展示，不反向影响任务归纳；多会话任务证据不足时显示「来源待核对」，不把当天所有会话都算作来源。
+- 任务清单生成显式使用无推理档、16000 输出预算；模型失败或返回空任务时直接报错且不写库，不再用「某人沟通处理」按会话兜底。
 
 ## 3. 验证
 
@@ -167,8 +168,10 @@ node --check src/engine/report.js
 node --check src/engine/rules.js
 node scripts/selftest-items.mjs   # 45 项通过
 node scripts/selftest-flow.mjs    # 24 项通过
-node scripts/selftest-report.mjs  # 17 项通过（生成逻辑隔离、来源归因、旧版兼容与导出）
+node scripts/selftest-report.mjs  # 21 项通过（生成逻辑隔离、参数、失败策略、来源归因与导出）
 ```
+
+真实模型探测：用 2026-11-27 的真实消息按同版提示词、无推理档和 16000 输出预算调用 `deepseek-flash`，成功返回 5 条业务任务（如「处理上海交易推送异常」「处理代理端按钮显示异常」），不再触发按人汇总。
 
 尚未完成：Host 侧进程未重启，真实面板里的新筛选、卡片按钮和来源列需要在下次刷新/重载后目视走查；本轮没有向任何真实联系人或群发送消息。
 

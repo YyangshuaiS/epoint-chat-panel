@@ -168,11 +168,18 @@ export class ReportEngine {
     let items;
     try {
       const prompt = `请把下面这一天我参与的工作归纳成 ${perDay} 条左右的任务（可少不可凑数）。\n\n${JSON.stringify(payload, null, 2)}`;
-      const parsed = await this.llm.completeJson({ system: REPORT_SYSTEM, prompt, maxTokens: 5000 });
+      const parsed = await this.llm.completeJson({
+        system: REPORT_SYSTEM,
+        prompt,
+        maxTokens: 16000,
+        reasoningEffort: 'none'
+      });
       items = Array.isArray(parsed) ? parsed : Array.isArray(parsed.items) ? parsed.items : [];
     } catch (error) {
-      this.logger.warn(`生成 ${day} 任务失败：${error instanceof Error ? error.message : String(error)}`);
-      items = fallbackItems(rows, perDay);
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`生成 ${day} 任务失败：${message}`);
+      // 不能再用“按人汇总”兜底冒充任务清单；失败就明确返回，让用户重试。
+      throw new Error(`生成 ${day} 任务失败：${message}。本次未写入任务清单，请稍后重试。`);
     }
 
     const cleaned = items
@@ -182,7 +189,10 @@ export class ReportEngine {
       }))
       .filter((item) => item.title && item.content);
 
-    const finalItems = cleaned.length ? mergeToRange(cleaned, perDay) : fallbackItems(rows, perDay);
+    if (!cleaned.length) {
+      throw new Error(`生成 ${day} 任务失败：模型没有返回有效任务。本次未写入任务清单，请稍后重试。`);
+    }
+    const finalItems = mergeToRange(cleaned, perDay);
     const validUids = new Set(sourceRows.map((row) => String(row.uid || '')).filter(Boolean));
     const singleConversationSources = conversationIds.length === 1
       ? normalizeSourceUids(sourceRows.map((row) => row.uid), validUids)
@@ -427,10 +437,6 @@ function inferSourceUids(item, rows, validSet) {
   );
 }
 
-function mergeSourceUids(items) {
-  return normalizeSourceUids(items.flatMap((item) => Array.isArray(item.sources) ? item.sources : []));
-}
-
 function csvCell(value) {
   const text = String(value === null || value === undefined ? '' : value);
   if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
@@ -454,27 +460,6 @@ function groupByDay(items) {
   return result;
 }
 
-/** 消息太少时的兜底归纳（不依赖模型）。 */
-function fallbackItems(rows, perDay) {
-  const byConversation = new Map();
-  for (const row of rows) {
-    const key = row.convTitle || row.convId;
-    if (!byConversation.has(key)) byConversation.set(key, []);
-    byConversation.get(key).push(row);
-  }
-  const items = [];
-  for (const [conv, list] of byConversation) {
-    const sample = list.map((row) => String(row.text || '').slice(0, 60)).filter(Boolean).slice(0, 3).join('；');
-    items.push({
-      title: `${conv.slice(0, 12)} 沟通处理`.slice(0, 20),
-      content: `在「${conv}」中处理 ${list.length} 条沟通：${sample}`.slice(0, 200),
-      sources: list.map((row) => row.uid).filter(Boolean).slice(0, 100)
-    });
-    if (items.length >= perDay) break;
-  }
-  return items;
-}
-
 /** 不足/超过目标条数时的合并与截断。 */
 function mergeToRange(items, perDay) {
   const max = perDay + 1;
@@ -484,8 +469,7 @@ function mergeToRange(items, perDay) {
     const rest = items.slice(max - 1);
     head.push({
       title: items[0].title,
-      content: rest.map((item) => item.title).join('；').slice(0, 200),
-      sources: mergeSourceUids(rest)
+      content: rest.map((item) => item.title).join('；').slice(0, 200)
     });
     return head;
   }
@@ -498,8 +482,7 @@ function mergeToRange(items, perDay) {
   if (rest.length) {
     keep.push({
       title: rest[0].title,
-      content: rest.map((item) => item.content).join(' ').slice(0, 300),
-      sources: mergeSourceUids(rest)
+      content: rest.map((item) => item.content).join(' ').slice(0, 300)
     });
   }
   return keep;
