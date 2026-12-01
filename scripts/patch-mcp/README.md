@@ -39,6 +39,16 @@ set EPOINT_MSG_DIR=C:\Users\you\AppData\Local\Programs\EpointMsg
 - 发送走 `RongIMLib.RongIMClient.getInstance().sendMessage(...)`，**不要**改成业务层 `RongIM.dataModel.Message.send`（会返回 `lib-35005`）；
 - 正文末尾强制追加 `—— 本消息由 AI 助手代发`（`markAi` 默认为 true）。
 
+## 发送后本机回显
+
+补丁在发送成功后会在**页面上下文**把这条消息补进客户端会话缓存（只写内存，不写 SDK 本地库，重启后由服务端历史补回，不会重复）：
+
+1. `webFrame.executeJavaScript` 注入到页面——preload 里的 `window` 是 `global`，看不到页面业务层的 `window.RongIM`，直接调用会静默失效；
+2. 用 `Message.get({...position:2})` 按正文回查该会话最新一条我方消息（SDK 的 onSuccess 不回传 messageId）；
+3. `Message._push(msg)` + `Conversation.observerList.notify(null, null, msg)` 触发聊天窗渲染。
+
+注意：`epointmessage`（文件助手）等系统会话的聊天窗不响应此通知，普通私聊/群聊正常。
+
 ## 客户端升级后
 
 升级会覆盖 `app.asar`，补丁丢失。重新执行 `status.js` 确认状态、`apply.js` 重打即可。

@@ -83,6 +83,41 @@ export const RENDER_FUNCTION = `/**
  */
 const sendIdempotency = new Map();
 
+/**
+ * 发送成功后同步到客户端页面（业务层）的内存会话缓存，避免「消息已发出但本机界面不显示」。
+ * 注意：preload 里的 window 是 preload 的 global，看不到页面业务层 window.RongIM，
+ * 因此这里用 webFrame.executeJavaScript 在页面上下文执行回显逻辑。
+ * 只写内存缓存并通知会话观察者，不写 SDK 本地库，避免重启后与服务端消息重复。
+ * SDK 的 onSuccess 常不回传 messageId，按正文回查该会话最新一条我方消息。
+ */
+function pushLocalEcho(conversationType, targetId, body) {
+    try {
+        const electron = require('electron');
+        const frame = electron && electron.webFrame;
+        if (!frame || typeof frame.executeJavaScript !== 'function') return;
+        const payload = JSON.stringify({
+            conversationType: Number(conversationType),
+            targetId: String(targetId),
+            body: String(body || '')
+        });
+        const code = '(function(){try{var P=' + payload + ';' +
+            'var R=window.RongIM;var dm=R&&R.dataModel;var M=dm&&dm.Message;' +
+            'if(!M||!dm.Conversation)return;' +
+            'var apply=function(msg){if(!msg)return;' +
+            'msg.conversationType=P.conversationType;msg.targetId=P.targetId;msg.messageDirection=1;' +
+            'try{M._push(msg,function(){});}catch(e){}' +
+            'try{dm.Conversation.observerList.notify(null,null,msg);}catch(e){}};' +
+            'M.get({conversationType:P.conversationType,targetId:P.targetId,timestamp:0,count:10,position:2,before:true},function(err,res){' +
+            'if(err)return;var list=(res&&(res.list||res))||[];var head=P.body.slice(0,12);' +
+            'for(var i=list.length-1;i>=0;i--){var m=list[i];' +
+            'if(Number(m.messageDirection)!==1)continue;' +
+            'var t=(m.content&&(m.content.content||m.content.text))||"";' +
+            'if(head&&t.indexOf(head)===-1)continue;apply(m);return;}});' +
+            '}catch(e){}})();';
+        frame.executeJavaScript(code);
+    } catch (e) {}
+}
+
 function sendMessageFromSDK(params) {
     const { conversationType, targetId, text, markAi, idempotencyKey } = params || {};
     return new Promise((resolve, reject) => {
@@ -135,6 +170,7 @@ function sendMessageFromSDK(params) {
         try {
             client.sendMessage(Number(conversationType), String(targetId), message, {
                 onSuccess: (messageId) => {
+                    pushLocalEcho(conversationType, targetId, body);
                     const now = Date.now();
                     const date = new Date(now);
                     const pad = (n) => String(n).padStart(2, '0');
@@ -208,7 +244,7 @@ export const PATCHES = [
   {
     file: '/src/modules/mcp/mcp.render.js',
     applied: (text) => text.includes('mcp:send-message') && text.includes('sendMessageFromSDK'),
-    upgraded: (text) => text.includes("indexOf('本消息由 AI 助手代发') === -1"),
+    upgraded: (text) => text.includes('pushLocalEcho'),
     edits: [
       { name: 'IPC 监听', find: CONTACT_REPLY_BLOCK, after: `\n${RENDER_HANDLER}` },
       { name: '发送实现', find: 'function getProfileFromSDK(params) {', before: RENDER_FUNCTION },
