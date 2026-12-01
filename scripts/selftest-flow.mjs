@@ -86,6 +86,20 @@ const items = new ItemEngine({ store, config, llm, logger, syncer });
 const todo = new TodoEngine({ store, config, llm, logger, syncer, items });
 const caseRunner = new CaseRunner({ store, config, llm, logger, syncer });
 const sender = new Sender({ bridge, store, config, logger, caseRunner });
+const evidenceRunner = new CaseRunner({
+  store,
+  config: { ...config, projects: [{ id: 'huaian', name: '淮安', repoProject: dir, repoProvince: null, repoProduct: null }] },
+  llm,
+  logger,
+  syncer
+});
+const urlMissing = evidenceRunner.collectEvidence({}, { id: 'huaian', name: '淮安', repoProject: dir }, {
+  keywords: ['申请发票'],
+  rawText: '申请发票页面不显示信用代码，页面地址 https://example.com/fapiao ，申请发票页面',
+  urls: ['https://example.com/fapiao'],
+  errors: [],
+  menus: ['申请发票']
+});
 const dispatch = createApi({
   config, store, bridge, syncer,
   digest: {}, items, todo, report: {}, caseRunner, sender, llm,
@@ -103,6 +117,7 @@ async function api(op, args) {
   if (!result.ok) throw new Error(op + ' 失败：' + result.error);
   return result.data;
 }
+check('已有页面地址时不再追问页面', urlMissing.missing.some((item) => item.includes('页面地址')), false);
 
 // ---- 准备一条群消息 ----
 const now = Date.now();
@@ -110,6 +125,16 @@ store.run(
   `INSERT INTO conversations (id, conversation_type, target_id, title, unread, is_top, notification_status, last_msg_time, updated_at)
    VALUES ('3_g1', 3, 'g1', '淮安项目组', 0, 0, 0, ?, ?)`,
   now, now
+);
+store.run(
+  `INSERT INTO messages (message_uid, message_id, conversation_id, sender_id, sender_name, direction, message_type,
+     content_raw, content_text, sent_time, is_read, raw_json, mentioned_ids, mentioned_all, refer_user_id, synced_at)
+   VALUES ('m0', 0, '3_g1', 'u1', '李工', 0, 'TextMessage', '{}', '页面地址 https://example.com/fapiao ，申请发票页面不显示信用代码', ?, 1, '{}', '', 0, '', ?)`,
+  now - 7200 * 1000, now
+);
+store.run(
+  "INSERT INTO message_analysis (message_uid, conversation_id, decision, created_at) VALUES ('m0', '3_g1', 'no_action', ?)",
+  now
 );
 store.run(
   `INSERT INTO messages (message_uid, message_id, conversation_id, sender_id, sender_name, direction, message_type,
@@ -126,7 +151,8 @@ check('主队列可见 1 条', list.length, 1);
 const todoId = list[0].id;
 
 const detail = await api('openTodo', { todoId: todoId });
-check('详情带来源消息', detail.messages.length, 1);
+check('详情带来源消息', detail.messages.length, 2);
+check('详情包含历史页面地址', detail.messages.some((message) => message.text.includes('example.com/fapiao')), true);
 check('详情默认没有草稿', detail.draft, null);
 
 // ---- 原位办理：生成短回复 ----
@@ -136,6 +162,12 @@ check('正文是短回复', analyzed.draft.replyText, '麻烦发一下具体页�
 check('内部诊断独立存放', analyzed.draft.internalSummary.length, 2);
 check('依据不进入正文', analyzed.draft.replyText.indexOf('http') < 0, true);
 check('草稿记录事项版本', analyzed.draft.basedOnVersion >= 1, true);
+const caseContext = store.get('SELECT context_json FROM cases WHERE id = ?', analyzed.case.id);
+check('草稿上下文包含历史页面地址', caseContext.context_json.includes('example.com/fapiao'), true);
+store.run("UPDATE cases SET context_json = '{\"messages\":[]}' WHERE id = ?", analyzed.case.id);
+caseRunner.createFromTodo(todoId);
+const refreshedCase = store.get('SELECT context_json FROM cases WHERE id = ?', analyzed.case.id);
+check('复用旧 Case 时刷新历史上下文', refreshedCase.context_json.includes('example.com/fapiao'), true);
 
 const draftId = analyzed.draft.id;
 const draftVersion = analyzed.draft.version;

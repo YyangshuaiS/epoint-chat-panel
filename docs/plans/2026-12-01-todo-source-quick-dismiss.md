@@ -70,6 +70,16 @@
 
 **Step 3:** 增加 `scripts/selftest-llm.mjs`，验证即使 DSH 默认是 commandcode，调用仍走官方 provider。
 
+### Task 4.2: 保留事项历史上下文
+
+**Step 1:** 事项上下文扩为前 12 条 + 后 3 条；建卡和合并时把锚点之前的同会话消息以 `context` 关系挂入事项，不覆盖已有来源/补充关系。
+
+**Step 2:** 增加幂等 `backfillContext()`，插件启动时为缺少上下文的旧活跃事项补最近 12 条。
+
+**Step 3:** 详情和草稿改取最近 N 条；关键消息过滤纯图片/文件；已有页面 URL/菜单时，草稿待确认不再追问页面地址。
+
+**Step 4:** 复用已有 Case 时重新装配 `context.messages`，避免旧 Case 继续用过期上下文；旧卡启动时幂等补齐。
+
 ### Task 4: 重设计队列与任务表格
 
 **Files:**

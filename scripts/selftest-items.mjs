@@ -247,6 +247,47 @@ const groupOnly = todos.list({ status: 'all', conversationType: 3 });
 check('私聊分类有数据且类型全部正确', privateOnly.length > 0 && privateOnly.every((item) => Number(item.conversationType) === 1), true);
 check('群组分类有数据且类型全部正确', groupOnly.length > 0 && groupOnly.every((item) => Number(item.conversationType) === 3), true);
 
+// ---- 14. 建卡时保留同会话历史上下文（页面地址不能丢） ----
+addConversation({ id: '3_ctx', title: '淮安客服交流群' });
+const historyUid = addMessage({
+  conversationId: '3_ctx',
+  text: '申请发票页面不显示信用代码，页面地址 https://ggzy.example/fapiao/SanFangKaiPiao',
+  sentTime: now - 12 * 60000,
+  senderName: '陆洁'
+});
+addMessage({
+  conversationId: '3_ctx',
+  text: '[图片](https://im.example/screenshot1.png)',
+  sentTime: now - 11 * 60000,
+  senderName: '陆洁'
+});
+addMessage({
+  conversationId: '3_ctx',
+  text: '[图片](https://im.example/screenshot2.png)',
+  sentTime: now - 10.5 * 60000,
+  senderName: '陆洁'
+});
+addMessage({
+  conversationId: '3_ctx',
+  text: '@张工 刘远洋请看下这个申请发票问题',
+  sentTime: now - 10 * 60000,
+  senderName: '刘远洋',
+  mentionedIds: myUserId
+});
+result = await drain();
+const contextCard = todos.list({ status: 'all' }).find((item) => item.conversationId === '3_ctx');
+check('历史上下文夹具已建卡', Boolean(contextCard), true);
+const contextDetail = todos.open(contextCard.id);
+check('建卡时挂入历史上下文消息', contextDetail.messages.some((message) => message.uid === historyUid), true);
+check('关键消息保留页面地址', contextDetail.keyMessages.some((message) => message.text.includes('https://ggzy.example/fapiao')), true);
+check('历史上下文不计入来源消息数', todos.get(contextCard.id).messageCount, 1);
+store.run("DELETE FROM todo_messages WHERE todo_id = ? AND relation = 'context'", contextCard.id);
+check('模拟旧卡缺少历史上下文', todos.open(contextCard.id).messages.length, 1);
+const backfilled = items.backfillContext();
+check('旧卡补齐历史上下文', todos.open(contextCard.id).messages.some((message) => message.text.includes('https://ggzy.example/fapiao')), true);
+check('上下文补齐有实际写入', backfilled.linked > 0, true);
+check('上下文补齐可重复执行', items.backfillContext().linked, 0);
+
 console.log(`\n共 ${failures} 项失败`);
 store.close();
 rmSync(dir, { recursive: true, force: true });

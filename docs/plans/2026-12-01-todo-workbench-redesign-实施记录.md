@@ -140,6 +140,15 @@ node scripts/migrate-items.mjs --json     # 机器可读预览
 - 来源只做展示，不反向影响任务归纳；多会话任务证据不足时显示「来源待核对」，不把当天所有会话都算作来源。
 - 任务清单生成显式使用无推理档、16000 输出预算；模型失败或返回空任务时直接报错且不写库，不再用「某人沟通处理」按会话兜底。
 
+### 2.11 事项历史上下文完整性（2026-12-01 补充）
+
+- 事项决策上下文从“前 5 条”扩到“前 12 条 + 后 3 条”，让页面地址、报错原文不至于被后续消息挤出窗口。
+- `createTodo` / `mergeTodo` 会把触发消息之前的同会话记录以 `context` 关系挂到 `todo_messages`，详情时间线和草稿都能读取；`context` 不计入来源消息数，也不会覆盖已有的 `source/supplement/reply` 关系。
+- 插件启动时调用幂等的 `backfillContext()`，为缺少上下文的旧活跃事项补最近 12 条前文；可以安全重复执行。
+- `TodoEngine.open` 与 `CaseRunner.todoMessages` 改为取“最近 60/30 条”后再按时间升序，避免早期消息占满上限把最新页面地址截掉；“最近关键消息”优先展示有文字内容的消息，纯图片/文件不再挤掉 URL。
+- 草稿待确认项改为按真实缺失判断：已有 URL/菜单路径时不再追问页面地址；只有消息提到报错但没有报错原文时才追问报错。
+- 同一事项复用已有 Case 时，重新装配 `context.messages` 和项目信息，避免旧 Case 继续使用“只有最后一条消息”的旧上下文。
+
 ## 3. 验证
 
 三个脚本都是自包含的（临时库 + mock 模型 / mock 客户端），不接触真实数据：
@@ -172,8 +181,8 @@ node --check client.js
 node --check src/engine/todo.js
 node --check src/engine/report.js
 node --check src/engine/rules.js
-node scripts/selftest-items.mjs   # 45 项通过
-node scripts/selftest-flow.mjs    # 24 项通过
+node scripts/selftest-items.mjs   # 53 项通过（含历史上下文与旧卡补齐）
+node scripts/selftest-flow.mjs    # 28 项通过（含草稿历史页面地址与旧 Case 刷新）
 node scripts/selftest-report.mjs  # 21 项通过（生成逻辑隔离、参数、失败策略、来源归因与导出）
 node scripts/selftest-llm.mjs     # 9 项通过（官方 provider 固定路由）
 ```

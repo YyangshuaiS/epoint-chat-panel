@@ -610,6 +610,7 @@ export class ItemEngine {
       throw error;
     }
     this.linkMessage(id, message.uid, 'source', message.sentTime);
+    this.linkContextMessages(id, entry, message);
     this.addEvent(id, 'created', {
       messageUid: message.uid,
       responsibility: entry.classified.level,
@@ -637,6 +638,7 @@ export class ItemEngine {
     if (!todo.project_id && result.project) patch.project_id = String(result.project);
     this.updateTodo(todo.id, patch);
     this.linkMessage(todo.id, message.uid, 'supplement', message.sentTime);
+    this.linkContextMessages(todo.id, entry, message);
     this.addEvent(todo.id, 'updated', {
       messageUid: message.uid,
       relation: 'supplement',
@@ -686,24 +688,83 @@ export class ItemEngine {
     );
   }
 
+  /** 把触发消息之前的同会话记录挂到事项，供详情和草稿使用；不增加来源消息计数。 */
+  linkContextMessages(todoId, entry, anchorMessage) {
+    const anchorTime = Number(anchorMessage.sentTime) || 0;
+    for (const context of entry.contextMessages || []) {
+      const uid = context.message_uid;
+      if (!uid || uid === anchorMessage.uid) continue;
+      if (Number(context.sent_time) > anchorTime) continue;
+      this.linkMessage(todoId, uid, 'context', context.sent_time, { preserveExisting: true });
+    }
+  }
+
+  /** 旧事项缺少上下文时，按最后一条消息向前补 12 条；幂等，可安全重复执行。 */
+  backfillContext({ limit = 300 } = {}) {
+    const todos = this.store.all(
+      `SELECT t.id AS id, t.conversation_id AS conversationId,
+              COALESCE(NULLIF(t.last_message_uid, ''), t.anchor_message_uid) AS anchorUid
+       FROM todos t
+       WHERE t.status IN ('open','waiting') AND t.merged_into IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM todo_messages tm WHERE tm.todo_id = t.id AND tm.relation = 'context'
+         )
+       ORDER BY COALESCE(t.last_activity_at, t.updated_at, t.created_at) DESC
+       LIMIT ?`
+      , Math.min(Math.max(Number(limit) || 300, 1), 1000)
+    );
+    let linked = 0;
+    let repaired = 0;
+    for (const todo of todos) {
+      if (!todo.anchorUid) continue;
+      const anchor = this.store.get(
+        'SELECT sent_time AS sentTime FROM messages WHERE message_uid = ? AND conversation_id = ?',
+        todo.anchorUid,
+        todo.conversationId
+      );
+      if (!anchor) continue;
+      const contexts = this.store.all(
+        `SELECT message_uid AS uid, sent_time AS sentTime FROM messages
+         WHERE conversation_id = ? AND sent_time < ?
+         ORDER BY sent_time DESC LIMIT 12`,
+        todo.conversationId,
+        Number(anchor.sentTime) || 0
+      ).reverse();
+      let count = 0;
+      for (const context of contexts) {
+        if (this.linkMessage(todo.id, context.uid, 'context', context.sentTime, { preserveExisting: true })) count += 1;
+      }
+      if (count) {
+        linked += count;
+        repaired += 1;
+        this.addEvent(todo.id, 'context.backfilled', { count });
+      }
+    }
+    return { todos: todos.length, repaired, linked };
+  }
+
   /** 一条消息最多归属一张活跃事项（多请求拆分靠 request_index）。 */
-  linkMessage(todoId, messageUid, relation, sentTime) {
-    if (!messageUid) return;
+  linkMessage(todoId, messageUid, relation, sentTime, options = {}) {
+    if (!messageUid) return false;
     const owner = this.activeOwner(messageUid);
     if (owner && owner !== todoId) {
       this.addEvent(todoId, 'message.skipped', { messageUid, owner, reason: '消息已归属其他活跃事项' });
-      return;
+      return false;
     }
-    this.store.run(
+    const conflict = options.preserveExisting
+      ? 'DO NOTHING'
+      : 'DO UPDATE SET relation = excluded.relation';
+    const result = this.store.run(
       `INSERT INTO todo_messages (todo_id, message_uid, relation, sent_time, created_at)
        VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(todo_id, message_uid) DO UPDATE SET relation = excluded.relation`,
+       ON CONFLICT(todo_id, message_uid) ${conflict}`,
       todoId,
       messageUid,
       relation,
       Number(sentTime) || Date.now(),
       Date.now()
     );
+    return Boolean(result && Number(result.changes || 0) > 0);
   }
 
   activeOwner(messageUid) {
@@ -763,12 +824,12 @@ export class ItemEngine {
     );
   }
 
-  /** 该消息前后各取几条，避免把整段群历史塞给模型。 */
+  /** 取触发消息之前 12 条、之后 3 条，既保留页面地址等前文，又避免塞入整段群历史。 */
   contextMessages(conversationId, sentTime) {
     const before = this.store.all(
-      `SELECT sender_name, sender_id, direction, content_text AS text, sent_time
+      `SELECT message_uid, sender_name, sender_id, direction, content_text AS text, sent_time
        FROM messages WHERE conversation_id = ? AND sent_time <= ?
-       ORDER BY sent_time DESC LIMIT 5`,
+       ORDER BY sent_time DESC LIMIT 12`,
       conversationId,
       Number(sentTime) || 0
     );

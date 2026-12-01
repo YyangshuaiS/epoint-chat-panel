@@ -47,13 +47,33 @@ export class CaseRunner {
   createFromTodo(todoId) {
     const todoRow = this.store.get('SELECT * FROM todos WHERE id = ?', todoId);
     if (!todoRow) throw new Error('事项不存在');
+    const conversation = this.store.get('SELECT * FROM conversations WHERE id = ?', todoRow.conversation_id);
     // 同一事项复用同一个 Case：办理是动作，不重复造壳
-    const existing = this.store.get('SELECT id FROM cases WHERE todo_id = ? ORDER BY created_at DESC LIMIT 1', todoId);
+    const existing = this.store.get('SELECT * FROM cases WHERE todo_id = ? ORDER BY created_at DESC LIMIT 1', todoId);
     if (existing) {
+      // 历史上下文可能由旧版本或后续补齐产生，复用 Case 时必须重新装配消息。
+      const oldContext = safeJson(existing.context_json) || {};
+      const project = this.locateProject(`${todoRow.title} ${todoRow.summary} ${conversation ? conversation.title : ''}`);
+      const context = {
+        ...oldContext,
+        source: 'todo',
+        todoId,
+        conversationId: todoRow.conversation_id,
+        conversationTitle: conversation ? conversation.title : '',
+        projectId: project ? project.id : todoRow.project_id || oldContext.projectId || '',
+        lastMessage: todoRow.summary || '',
+        messages: this.todoMessages(todoId)
+      };
+      this.store.run(
+        'UPDATE cases SET title = ?, project_id = ?, context_json = ? WHERE id = ?',
+        todoRow.title,
+        context.projectId,
+        JSON.stringify(context),
+        existing.id
+      );
       this.setAnalysisStatus(todoId, 'ready');
       return this.get(existing.id);
     }
-    const conversation = this.store.get('SELECT * FROM conversations WHERE id = ?', todoRow.conversation_id);
     const messages = this.todoMessages(todoId);
     const project = this.locateProject(`${todoRow.title} ${todoRow.summary} ${conversation ? conversation.title : ''}`);
     const id = randomUUID();
@@ -269,7 +289,16 @@ export class CaseRunner {
       collect(keyword, Math.max(6, Math.ceil(limit / Math.max(keywords.length, 1))));
     }
     if (!evidence.length) collect(String(facts.rawText || '').replace(/\s+/g, ' ').slice(0, 40), 30);
-    if (!evidence.length) missing.push('代码检索没有命中，需要页面地址或报错原文');
+    if (!evidence.length) {
+      const rawText = String(facts.rawText || '');
+      const hasLocation = Boolean((facts.urls || []).length || (facts.menus || []).length);
+      const mentionsError = /报错|异常|错误|失败|500|堆栈|闪退/.test(rawText);
+      const hasError = Boolean((facts.errors || []).length);
+      const needs = [];
+      if (!hasLocation) needs.push('具体页面地址或菜单路径');
+      if (mentionsError && !hasError) needs.push('完整报错原文');
+      if (needs.length) missing.push('代码检索没有命中，需要补充' + needs.join('和'));
+    }
     if (!project) missing.push('未能判断所属项目，请确认是淮安、临沂还是无锡');
     return { evidence, missing };
   }
@@ -427,11 +456,11 @@ export class CaseRunner {
     const rows = this.store.all(
       `SELECT m.message_uid AS uid, m.sender_name AS senderName, m.direction, m.content_text AS text, m.sent_time AS sentTime
        FROM todo_messages tm JOIN messages m ON m.message_uid = tm.message_uid
-       WHERE tm.todo_id = ? ORDER BY m.sent_time ASC LIMIT 30`,
+       WHERE tm.todo_id = ? ORDER BY m.sent_time DESC LIMIT 30`,
       todoId
     );
     if (rows.length) {
-      return rows.map((row) => ({
+      return rows.reverse().map((row) => ({
         uid: row.uid,
         from: Number(row.direction) === 1 ? '我' : row.senderName || '',
         text: String(row.text || '').slice(0, 500),

@@ -244,7 +244,7 @@ export class TodoEngine {
        FROM todo_messages tm
        JOIN messages m ON m.message_uid = tm.message_uid
        WHERE tm.todo_id = ?
-       ORDER BY m.sent_time ASC
+       ORDER BY m.sent_time DESC
        LIMIT ?`,
       todoId,
       DETAIL_MESSAGE_LIMIT
@@ -257,7 +257,7 @@ export class TodoEngine {
       type: row.type,
       text: row.text,
       sentTime: Number(row.sentTime)
-    }));
+    })).reverse();
     const events = this.store.all(
       'SELECT type, payload, created_at FROM todo_events WHERE todo_id = ? ORDER BY created_at ASC LIMIT 40',
       todoId
@@ -274,7 +274,7 @@ export class TodoEngine {
       events,
       caseId: caseRow ? caseRow.id : '',
       draft,
-      keyMessages: messages.slice(-3)
+      keyMessages: pickKeyMessages(messages, 3)
     };
   }
 
@@ -560,6 +560,17 @@ export class TodoEngine {
   suppressionFor(conversationId) {
     return matchSuppression(this.store.all('SELECT * FROM todo_suppressions'), { conversationId });
   }
+}
+
+/** 关键消息优先展示有文字的内容，避免连续图片/文件把页面地址挤出视野。 */
+function pickKeyMessages(messages, limit) {
+  const texted = messages.filter((message) => {
+    const text = String(message.text || '').trim();
+    if (text.length < 6) return false;
+    return !/^\[(图片|文件|语音|视频|表情|名片)\]/.test(text);
+  });
+  const selected = texted.length ? texted.slice(-limit) : messages.slice(-limit);
+  return selected.sort((a, b) => a.sentTime - b.sentTime);
 }
 
 function safeJson(text) {

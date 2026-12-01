@@ -210,6 +210,14 @@ export function apply(ctx, rawConfig) {
       state.digest = new DigestEngine({ store, config, llm, logger });
       // 事项引擎先装，TodoEngine 只负责查询与状态机
       state.items = new ItemEngine({ store, config, llm, logger, syncer });
+      try {
+        const backfilled = state.items.backfillContext();
+        if (backfilled.linked) {
+          logger.info(`已为 ${backfilled.repaired} 个事项补齐 ${backfilled.linked} 条历史上下文`);
+        }
+      } catch (error) {
+        logger.warn(`历史上下文补齐失败：${error instanceof Error ? error.message : String(error)}`);
+      }
       state.todo = new TodoEngine({ store, config, llm, logger, syncer, items: state.items });
       state.report = new ReportEngine({ store, config, llm, logger });
       state.caseRunner = new CaseRunner({ store, config, llm, logger, syncer });
