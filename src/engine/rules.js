@@ -1,14 +1,52 @@
 /**
- * 待办规则粗筛（需求文档 6.4）。
+ * 事项生成的规则层（重设计 2026-12-01 第 5 章）。
  *
- * R1 私聊未读 / R2 群聊@我 / R3 已读未回 / R4 求助关键词 / R5 噪声排除。
- * 粗筛只产出候选，是否成为待办由 LLM 精炼与抑制表决定。
+ * 规则只做三件事，都不再单独决定"建卡"：
+ *   1. 噪声排除：系统通知、群公告、机器人、纯表情；
+ *   2. 责任分级：直接找我 / 可能相关 / 仅讨论 / 噪声；
+ *   3. 去向路由：主队列、关注摘要、丢弃（含免打扰矩阵与历史时效）。
+ *
+ * 关键词（报错 / 需求 / 接口 / 500 / 急）只用于找候选，
+ * 必须同时存在请求、疑问、指派或待响应上下文才算责任信号。
  */
+
+export const RESPONSIBILITY = {
+  direct: 'direct',
+  possible: 'possible',
+  discussion: 'discussion',
+  noise: 'noise'
+};
+
+export const RESPONSIBILITY_LABEL = {
+  direct: '直接找我',
+  possible: '可能相关',
+  discussion: '仅讨论',
+  noise: '噪声'
+};
 
 const HELP_KEYWORDS = [
   '报错', '异常', '帮忙看', '帮忙', '看下', '看一下', '是不是', '能不能', '需求', '故障',
-  '超时', '接口', '500', '急', '问题', '不对', '失败', '解决', '支持', '怎么弄', '怎么弄'
+  '超时', '接口', '500', '急', '问题', '不对', '失败', '解决', '支持', '怎么弄'
 ];
+
+/** 请求 / 疑问 / 指派上下文——没有这些就只是讨论。 */
+const REQUEST_PATTERNS = [
+  /[?？]/, /吗[\s，。]?$/, /呢[\s，。]?$/, /是否/, /能不能/, /能否/, /可不可以/, /怎么(弄|办|处理|回事)/,
+  /如何/, /为什么/, /麻烦/, /请(帮|问|看|确认|发|给)/, /帮忙/, /帮看/, /看一下/, /看下/, /确认一下/,
+  /发一?下/, /给一?下/, /有没有/, /需要你/, /由你/, /你(来|去|帮)/, /求(助|教)/, /赶紧/, /尽快/, /急[!！]?/
+];
+
+/**
+ * 同一事项的补充分信号：补充截图、报错原文、复现步骤、页面地址。
+ * 命中且同会话已有活跃事项时，交给模型判断 merge，而不是当闲聊丢掉。
+ */
+const SUPPLEMENT_PATTERNS = [
+  /报错/, /错误/, /异常/, /截图/, /日志/, /堆栈/, /补充/, /复现/, /步骤/, /页面地址/,
+  /还是/, /仍然/, /同样/, /又出现/, /一样的/, /试了/, /试试/, /也不行/, /完整报错/, /附件/
+];
+
+/** 指派给我的措辞（群聊里没 @ 也可能是明确交给我）。 */
+const ASSIGN_PATTERNS = [/由你(负责|处理|看|跟进)/, /你来(处理|看|跟进|弄)/, /交给你/, /麻烦你/, /请你/];
 
 const NOISE_PATTERNS = [
   /^\[群通知\]/, /^\[群公告\]/, /^\[通知\]/, /^\[撤回/, /^\[语音/, /^\[表情\]$/, /^\[名片\]/,
@@ -20,7 +58,17 @@ const SYSTEM_SENDERS = new Set(['', 'system', 'admin', 'filehelper', 'file_trans
 /** 合并转发/文件助手等会话直接排除。 */
 const NOISE_TITLES = ['文件传输助手', '系统通知', '群助手'];
 
+const NOISE_TYPES = new Set([
+  'GroupNotifyMessage',
+  'GroupMemChangedNotifyMessage',
+  'GroupNoticeNotifyMessage',
+  'InformationNotificationMessage',
+  'RecallCommandMessage',
+  'VideoSummaryMessage'
+]);
+
 export function isNoiseMessage(text, messageType) {
+  if (messageType && NOISE_TYPES.has(String(messageType))) return true;
   if (messageType && /Notify|Notification|Recall|Video/.test(messageType)) return true;
   const value = String(text || '').trim();
   if (!value) return true;
@@ -33,70 +81,6 @@ export function isNoiseConversation(title) {
   return NOISE_TITLES.some((item) => value.includes(item));
 }
 
-function containsHelpKeyword(text) {
-  const value = String(text || '');
-  return HELP_KEYWORDS.some((keyword) => value.includes(keyword));
-}
-
-/**
- * 对一个会话的消息序列做粗筛。
- * @param {object} input
- * @param {{id: string, title: string, conversationType: number, unread: number}} input.conversation
- * @param {Array<{uid: string, text: string, senderId: string, senderName: string, direction: number, type: string, sentTime: number}>} input.messages 时间倒序或正序均可，函数内自行排序
- * @param {{myUserId: string, now?: number, selfNames?: string[]}} input.context
- * @returns {null | {rule: string, reason: string, lastMessage: object, messages: object[]}}
- */
-export function screenConversation({ conversation, messages, context }) {
-  if (!conversation) return null;
-  if (isNoiseConversation(conversation.title)) return null;
-
-  const sorted = [...messages].sort((a, b) => a.sentTime - b.sentTime);
-  const usable = sorted.filter((message) => !isNoiseMessage(message.text, message.type));
-  if (!usable.length) return null;
-
-  const last = usable[usable.length - 1];
-  const now = context.now || Date.now();
-  const myUserId = context.myUserId || '';
-  const fromOther = last.direction !== 1 && (!myUserId || last.senderId !== myUserId);
-  const gapMin = (now - Number(last.sentTime || 0)) / 60000;
-
-  // 我回复过就不算未回
-  const repliedAfter = sorted.some(
-    (message) => message.direction === 1 && Number(message.sentTime) > Number(last.sentTime)
-  );
-
-  // R2 群聊 @我
-  if (conversation.conversationType === 3 && fromOther) {
-    const selfNames = context.selfNames && context.selfNames.length ? context.selfNames : [];
-    const mentioned = selfNames.some((name) => name && String(last.text || '').includes(`@${name}`));
-    if (mentioned) {
-      return { rule: 'R2', reason: '群聊里有人 @我', lastMessage: last, messages: tail(usable, 12) };
-    }
-  }
-
-  // R1 私聊未读
-  if (conversation.conversationType === 1 && fromOther) {
-    if (Number(conversation.unread || 0) > 0 && gapMin > 10) {
-      return { rule: 'R1', reason: '私聊有未读消息', lastMessage: last, messages: tail(usable, 12) };
-    }
-    // R3 已读未回（未读数已清零，但最后一条仍是对方且我没回）
-    if (Number(conversation.unread || 0) === 0 && !repliedAfter && gapMin > 30) {
-      return { rule: 'R3', reason: '会话最后一条来自对方且我未回复', lastMessage: last, messages: tail(usable, 12) };
-    }
-  }
-
-  // R4 求助关键词（群聊或私聊都可能）
-  if (fromOther && containsHelpKeyword(last.text)) {
-    return { rule: 'R4', reason: '最后一条消息含求助关键词', lastMessage: last, messages: tail(usable, 12) };
-  }
-
-  return null;
-}
-
-function tail(list, count) {
-  return list.slice(Math.max(0, list.length - count));
-}
-
 /** 是否属于系统账号/机器人。 */
 export function isSystemSender(senderId, senderName) {
   const id = String(senderId || '').toLowerCase();
@@ -105,8 +89,177 @@ export function isSystemSender(senderId, senderName) {
   return /机器人|助手|系统|通知|客服/.test(name) && name.length <= 12;
 }
 
+export function hasHelpKeyword(text) {
+  const value = String(text || '');
+  return HELP_KEYWORDS.some((keyword) => value.includes(keyword));
+}
+
+export function hasRequestContext(text) {
+  const value = String(text || '');
+  if (!value) return false;
+  return REQUEST_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+export function looksLikeSupplement(text) {
+  const value = String(text || '');
+  if (!value) return false;
+  return SUPPLEMENT_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+export function hasAssignContext(text) {
+  const value = String(text || '');
+  return ASSIGN_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+/** 结构化 @ 命中我（mentionedInfo 优先，显示名只做兜底）。 */
+export function mentionsMe(message, { myUserId, selfNames } = {}) {
+  const mentioned = message && message.mentioned;
+  const ids = (mentioned && Array.isArray(mentioned.userIds)) ? mentioned.userIds : [];
+  if (myUserId && ids.some((id) => String(id) === String(myUserId))) return true;
+  const text = String((message && message.text) || '');
+  // @所有人不等于直接找我：只作为弱信号，不在这里返回
+  for (const name of selfNames || []) {
+    if (name && text.includes('@' + name)) return true;
+  }
+  return false;
+}
+
+/** 在后继消息里找"别人已经接手/回应"的证据。 */
+export function findResponseAfter(message, laterMessages) {
+  const senderId = String((message && message.senderId) || '');
+  const sentTime = Number((message && message.sentTime) || 0);
+  for (const later of laterMessages || []) {
+    if (Number(later.sentTime) <= sentTime) continue;
+    if (Number(later.direction) === 1) continue;
+    if (String(later.senderId || '') === senderId) continue;
+    return later;
+  }
+  return null;
+}
+
+/**
+ * 责任分级。
+ * @param {object} input
+ * @param {object} input.message 归一化消息（含 mentioned / referUserId）
+ * @param {object} input.conversation 会话行
+ * @param {object} input.context { myUserId, selfNames, project, laterMessages, now }
+ * @returns {{level: string, reason: string, quiet: boolean, unresponded: boolean, respondedBy: string}}
+ */
+export function classifyMessage({ message, conversation, context = {} }) {
+  const conv = conversation || {};
+  // 兼容数据库行（snake_case）与面板对象（camelCase）
+  const convType = conv.conversationType !== undefined ? conv.conversationType : conv.conversation_type;
+  const notify = conv.notificationStatus !== undefined ? conv.notificationStatus : conv.notification_status;
+  const now = Number(context.now || Date.now());
+  const type = Number(convType) || 1;
+  const quiet = Number(notify || 0) !== 0;
+
+  if (!message) return { level: RESPONSIBILITY.noise, reason: '没有消息', quiet, unresponded: false, respondedBy: '' };
+  if (Number(message.direction) === 1) {
+    return { level: RESPONSIBILITY.noise, reason: '我自己发的消息', quiet, unresponded: false, respondedBy: '' };
+  }
+  if (isNoiseConversation(conv.title)) {
+    return { level: RESPONSIBILITY.noise, reason: '文件助手/系统会话', quiet, unresponded: false, respondedBy: '' };
+  }
+  if (isSystemSender(message.senderId, message.senderName)) {
+    return { level: RESPONSIBILITY.noise, reason: '系统账号或机器人', quiet, unresponded: false, respondedBy: '' };
+  }
+  if (isNoiseMessage(message.text, message.type)) {
+    return { level: RESPONSIBILITY.noise, reason: '系统通知/表情/空消息', quiet, unresponded: false, respondedBy: '' };
+  }
+
+  const later = context.laterMessages || [];
+  const responded = findResponseAfter(message, later);
+  const unresponded = !responded;
+  const respondedBy = responded ? String(responded.senderName || '') : '';
+  const text = String(message.text || '');
+
+  // 1) 群聊 @我 —— 结构化字段优先
+  if (type === 3 && mentionsMe(message, context)) {
+    return { level: RESPONSIBILITY.direct, reason: '群里 @我', quiet, unresponded, respondedBy };
+  }
+  // 2) 群里回复的是我的消息
+  if (type === 3 && context.myUserId && String(message.referUserId || '') === String(context.myUserId)) {
+    return { level: RESPONSIBILITY.direct, reason: '回复了我的消息', quiet, unresponded, respondedBy };
+  }
+  // 3) 明确指派给我
+  if (type === 3 && hasAssignContext(text)) {
+    return { level: RESPONSIBILITY.direct, reason: '明确指派给我', quiet, unresponded, respondedBy };
+  }
+  // 4) 私聊：按私聊规则，最终是否入队由时序决定
+  if (type === 1) {
+    if (!hasRequestContext(text) && !hasHelpKeyword(text)) {
+      return { level: RESPONSIBILITY.discussion, reason: '私聊里的寒暄或闲聊', quiet, unresponded, respondedBy };
+    }
+    return { level: RESPONSIBILITY.direct, reason: '私聊里对方提出请求', quiet, unresponded, respondedBy };
+  }
+  // 5) 群聊弱信号：必须同时有请求上下文 + 我的项目 / 故障词
+  if (hasRequestContext(text)) {
+    if (context.project) {
+      return { level: RESPONSIBILITY.possible, reason: '我负责项目里的请求', quiet, unresponded, respondedBy };
+    }
+    if (hasHelpKeyword(text)) {
+      return { level: RESPONSIBILITY.possible, reason: '群里的求助，未指定我', quiet, unresponded, respondedBy };
+    }
+    return { level: RESPONSIBILITY.discussion, reason: '群里的普通提问', quiet, unresponded, respondedBy };
+  }
+  // 6) 只有关键词、没有请求上下文
+  return { level: RESPONSIBILITY.discussion, reason: '只有关键词，没有请求上下文', quiet, unresponded, respondedBy };
+}
+
+/**
+ * 去向路由（免打扰矩阵）。
+ * @returns {{toQueue: boolean, toAttention: boolean, priority: string, reason: string}}
+ */
+export function routeOf({ level, quiet, unresponded, projectMatched, confidence }) {
+  if (level === RESPONSIBILITY.direct) {
+    return {
+      toQueue: true,
+      toAttention: false,
+      priority: confidence !== undefined && Number(confidence) >= 0.75 ? 'high' : 'normal',
+      reason: quiet ? '直接找我 · 免打扰群只降提醒' : '直接找我'
+    };
+  }
+  if (level === RESPONSIBILITY.possible) {
+    if (quiet) {
+      return { toQueue: false, toAttention: true, priority: 'low', reason: '免打扰群的普通求助，只进关注摘要' };
+    }
+    if (unresponded && (projectMatched || Number(confidence || 0) >= 0.6)) {
+      return { toQueue: true, toAttention: false, priority: 'low', reason: '我的项目、暂无人响应' };
+    }
+    return { toQueue: false, toAttention: true, priority: 'low', reason: '弱信号，等待更多上下文' };
+  }
+  if (level === RESPONSIBILITY.discussion) {
+    return { toQueue: false, toAttention: true, priority: 'low', reason: '仅讨论，保留消息即可' };
+  }
+  return { toQueue: false, toAttention: false, priority: 'low', reason: '噪声' };
+}
+
+/** 私聊时序：未读静默 15 分钟、已读未回 30 分钟后才进入候选。 */
+export function privateDelayPassed({ conversation, message, now, config }) {
+  const gapMin = (Number(now || Date.now()) - Number((message && message.sentTime) || 0)) / 60000;
+  const unread = Number((conversation && conversation.unread) || 0) > 0;
+  const need = unread
+    ? Number((config && config.privateUnreadDelayMin) || 15)
+    : Number((config && config.privateReplyDelayMin) || 30);
+  return { passed: gapMin >= need, gapMin: Math.round(gapMin), need };
+}
+
+/**
+ * 历史时效闸门：首次回补与迟到消息按责任级别给不同回看窗口。
+ * @returns {{stale: boolean, hours: number, ageHours: number}}
+ */
+export function historicalGate({ sentTime, level, now, config }) {
+  const direct = level === RESPONSIBILITY.direct;
+  const hours = direct
+    ? Number((config && config.historyDirectHours) || 72)
+    : Number((config && config.historyWeakHours) || 24);
+  const ageHours = (Number(now || Date.now()) - Number(sentTime || 0)) / 3600000;
+  return { stale: ageHours > hours, hours, ageHours: Math.round(ageHours) };
+}
+
 /** 忽略判定（需求 6.5）：四档粒度 + 有效期。 */
-export function matchSuppression(suppressions, { conversationId, title, text, senderId }, now = Date.now()) {
+export function matchSuppression(suppressions, { conversationId, todoId, title, text, senderId }, now = Date.now()) {
   for (const item of suppressions || []) {
     if (item.expires_at && Number(item.expires_at) < now) continue;
     const scope = String(item.scope || '');
@@ -119,7 +272,7 @@ export function matchSuppression(suppressions, { conversationId, title, text, se
         .filter(Boolean);
       if (keywords.some((keyword) => String(text || '').includes(keyword))) return item;
     }
-    if (scope === 'todo' && value && value === conversationId) return item;
+    if (scope === 'todo' && value && value === String(todoId || '')) return item;
   }
   return null;
 }

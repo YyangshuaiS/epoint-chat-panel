@@ -739,6 +739,9 @@ window.__ModuleLoader__.load({
 .epcp-table .is-result{width:88px}
 .epcp-table .is-ops{width:72px;text-align:right}
 .epcp-table .is-target{width:280px}
+.epcp-table .is-source{width:210px;min-width:180px}
+.epcp-sourceCell{display:flex;flex-direction:column;gap:2px;font-size:13px;line-height:20px;overflow-wrap:anywhere}
+.epcp-sourceMore{font-size:12px;line-height:18px;color:var(--epcp-text-3)}
 .epcp-tableDetail{background:var(--epcp-subtle);padding:10px 14px;border-radius:6px}
 .epcp-payload{font-family:"Cascadia Code",SFMono-Regular,Consolas,ui-monospace,monospace;font-size:12px;line-height:20px;
   white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;margin:0}
@@ -837,6 +840,44 @@ window.__ModuleLoader__.load({
 .epcp-btn[aria-pressed="true"]{background:var(--epcp-brand-soft);border-color:transparent;color:var(--epcp-brand);font-weight:600}
 .epcp-btn[aria-pressed="true"]:hover:not(:disabled){background:var(--epcp-brand-soft)}
 .epcp-page.epcp-brand-low .epcp-btn[aria-pressed="true"]{background:var(--epcp-subtle-strong);color:var(--epcp-text);box-shadow:inset 0 0 0 1px var(--epcp-border)}
+/* ---------- 事项工作台（2026-12-01 重设计） ---------- */
+.epcp-msgRows{display:flex;flex-direction:column;gap:6px}
+.epcp-msgRow{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-radius:6px;background:var(--epcp-subtle)}
+.epcp-msgRow.is-mine{background:var(--epcp-brand-soft)}
+.epcp-msgRowHead{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;font-size:12px;line-height:18px;color:var(--epcp-text-3)}
+.epcp-msgRowFrom{font-weight:600;color:var(--epcp-text-2);font-size:13px;line-height:20px}
+.epcp-msgRow .epcp-msgText{margin-top:0}
+.epcp-item[aria-current="true"]{background:var(--epcp-brand-soft);border-color:var(--epcp-brand-soft)}
+.epcp-item[aria-current="true"]::before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:2px;border-radius:2px;background:var(--epcp-brand)}
+.epcp-itemCard{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:stretch;border-radius:6px}
+.epcp-itemCard + .epcp-itemCard{margin-top:0;border-top:1px solid var(--epcp-border);border-radius:0}
+.epcp-itemCard:hover{background:var(--epcp-subtle)}
+.epcp-itemCard.is-selected{background:var(--epcp-brand-soft)}
+.epcp-itemQuick{display:flex;align-items:center;padding:0 8px 0 0}
+.epcp-itemQuick .epcp-btn{white-space:nowrap}
+.epcp-sourceFilter .epcp-seg{display:flex;width:100%}
+.epcp-sourceFilter .epcp-segBtn{flex:1;justify-content:center;padding:0 8px}
+.epcp-undoBar{display:flex;align-items:flex-start;gap:8px;padding:8px 10px;margin:2px 2px 8px;border:1px solid var(--epcp-border);
+  border-left:3px solid var(--epcp-success);border-radius:6px;background:var(--epcp-subtle)}
+.epcp-undoText{flex:1;min-width:0;font-size:12px;line-height:18px;color:var(--epcp-text-2)}
+.epcp-undoTitle{font-size:13px;line-height:20px;font-weight:600;color:var(--epcp-text)}
+.epcp-undoError{margin-top:2px;color:var(--epcp-danger)}
+.epcp-itemTitle{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;white-space:normal;overflow:hidden}
+.epcp-reply{display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid var(--epcp-border);border-radius:8px;background:var(--epcp-subtle)}
+.epcp-replyInput{min-height:120px;font-size:14px;line-height:22px;background:var(--epcp-surface)}
+.epcp-replyFoot{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.epcp-meta.is-warn{color:var(--epcp-warning)}
+.epcp-diag{border-top:1px solid var(--epcp-border);padding-top:8px}
+.epcp-diagToggle{display:flex;flex-wrap:wrap;align-items:center;gap:8px;width:100%;padding:8px;border:0;border-radius:6px;background:transparent;color:var(--epcp-text-2);font-size:13px;line-height:20px;cursor:pointer;text-align:left}
+.epcp-diagToggle:hover{background:var(--epcp-subtle)}
+.epcp-diagToggle:focus-visible{outline:2px solid var(--epcp-brand);outline-offset:2px}
+.epcp-diagBody{display:flex;flex-direction:column;gap:10px;padding:8px 10px 4px}
+.epcp-diagList{margin:0;padding-left:18px;font-size:13px;line-height:21px;color:var(--epcp-text-2)}
+.epcp-evidenceItem{width:100%;text-align:left;border:1px solid transparent;border-radius:6px;background:transparent;cursor:pointer;padding:8px 10px}
+.epcp-evidenceItem:hover{background:var(--epcp-subtle)}
+.epcp-evidenceItem:focus-visible{outline:2px solid var(--epcp-brand);outline-offset:2px}
+.epcp-receipt{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.epcp-w-sm .epcp-msgRow{padding:8px}
 `;
 
     // ---------- 基础组件 ----------
@@ -1360,6 +1401,471 @@ window.__ModuleLoader__.load({
     }
 
     // ======================================================================
+    // 事项工作台（2026-12-01 重设计）：数据层
+    //
+    // 一个待办 = 一件需要我推进的事。队列只做选中，办理全部在右侧原位完成。
+    // ======================================================================
+    const ITEM_STATUS = {
+      open: { label: '待处理', tone: 'brand' },
+      waiting: { label: '等待对方', tone: 'warning' },
+      snoozed: { label: '稍后', tone: 'neutral' },
+      expired: { label: '已过期', tone: 'neutral' },
+      done: { label: '已完成', tone: 'success' },
+      dismissed: { label: '已忽略', tone: 'neutral' },
+      merged: { label: '已合并', tone: 'neutral' }
+    };
+    const WORK_TABS = [
+      { value: 'open', label: '待处理' },
+      { value: 'waiting', label: '等待' },
+      { value: 'snoozed', label: '稍后' },
+      { value: 'attention', label: '关注' }
+    ];
+    const SOURCE_TYPE_OPTIONS = [
+      { value: 'all', label: '全部', icon: 'filter' },
+      { value: '1', label: '私聊', icon: 'user' },
+      { value: '3', label: '群组', icon: 'chat' }
+    ];
+    const REPLY_LIMIT = { answer: 200, followup: 80, manual: 200, legacy: 200 };
+    /** 消息与事项的关系，迁移来的旧卡会把整段上下文标成 context。 */
+    const RELATION_LABEL = { source: '来源', supplement: '补充', reply: '我的回复', resolve: '解决', context: '上下文' };
+
+    function itemStatusMeta(value) {
+      return ITEM_STATUS[value] || ITEM_STATUS.open;
+    }
+    /** 分类只读取真实会话类型，不再展示“私聊待回”等推测性责任标签。 */
+    function conversationKindLabel(item) {
+      return Number(item && item.conversationType) === 3 ? '群组' : '私聊';
+    }
+    /** 等了多少时间：主队列最关心这个，比创建时间更有用。 */
+    function waitText(item) {
+      if (!item) return '';
+      const minutes = Number(item.waitingMinutes || 0);
+      if (minutes >= 60 * 24) return '等待 ' + Math.round(minutes / 60 / 24) + ' 天';
+      if (minutes >= 60) return '等待 ' + Math.round(minutes / 60) + ' 小时';
+      if (minutes > 0) return '等待 ' + minutes + ' 分钟';
+      return relTime(item.lastActivityAt);
+    }
+    function replyLimitOf(mode) {
+      return REPLY_LIMIT[mode] || REPLY_LIMIT.answer;
+    }
+    function replyIdle(state) {
+      return !state || !state.dirty;
+    }
+
+    function useWorkbench(options) {
+      const app = options.app;
+      const active = options.active;
+      const [tab, setTab] = useState('open');
+      const [keyword, setKeyword] = useState('');
+      const [sort, setSort] = useState('queue');
+      const [sourceType, setSourceType] = useState('all');
+      const [list, setList] = useState([]);
+      const [loading, setLoading] = useState(false);
+      const [error, setError] = useState('');
+      const [counts, setCounts] = useState({ open: 0, waiting: 0, snoozed: 0, expired: 0, done: 0 });
+      const [selectedId, setSelectedId] = useState('');
+      const [detail, setDetail] = useState({ id: '', todo: null, messages: [], events: [], draft: null, loading: false, error: '' });
+      const [reply, setReply] = useState({ todoId: '', draftId: '', text: '', base: '', dirty: false, savedAt: 0, stale: false });
+      const [op, setOp] = useState({ analyzing: false, saving: false, sending: false, busyId: '', scanning: false });
+      const [receipt, setReceipt] = useState(null);
+      const [sendIssue, setSendIssue] = useState(null);
+      const [diagOpen, setDiagOpen] = useState(false);
+      const [timelineOpen, setTimelineOpen] = useState(false);
+      const [attention, setAttention] = useState([]);
+      const [dismissal, setDismissal] = useState(null);
+
+      const listGuard = useRef(null);
+      if (!listGuard.current) listGuard.current = createLatestGuard();
+      const detailGuard = useRef(null);
+      if (!detailGuard.current) detailGuard.current = createLatestGuard();
+      const listRef = useRef(list);
+      listRef.current = list;
+      const replyRef = useRef(reply);
+      replyRef.current = reply;
+      const detailRef = useRef(detail);
+      detailRef.current = detail;
+      const notify = app.notify;
+
+      const refreshCounts = useCallback(async () => {
+        try {
+          const data = await call('todoCounts');
+          if (data) setCounts(data);
+        } catch {
+          /* 计数失败不影响主体 */
+        }
+      }, []);
+
+      const loadList = useCallback(async (silent) => {
+        const accept = listGuard.current();
+        if (!silent && !listRef.current.length) setLoading(true);
+        try {
+          if (tab === 'attention') {
+            const data = await call('attention', { days: 3 });
+            if (!accept()) return;
+            setAttention(Array.isArray(data) ? data : []);
+            setError('');
+            return;
+          }
+          const data = await call('listTodos', {
+            status: tab,
+            keyword: keyword.trim(),
+            sort: sort,
+            conversationType: sourceType === 'all' ? undefined : Number(sourceType)
+          });
+          if (!accept()) return;
+          setList(Array.isArray(data) ? data : []);
+          setError('');
+        } catch (caught) {
+          if (accept()) setError(errorText(caught));
+        } finally {
+          if (accept()) setLoading(false);
+        }
+      }, [tab, keyword, sort, sourceType]);
+
+      const loadDetail = useCallback(async (id) => {
+        if (!id) return;
+        const accept = detailGuard.current();
+        setDetail((prev) => (prev.id === id
+          ? Object.assign({}, prev, { loading: true, error: '' })
+          : { id: id, todo: null, messages: [], events: [], draft: null, loading: true, error: '' }));
+        try {
+          const data = await call('openTodo', { todoId: id });
+          if (!accept()) return;
+          setDetail({
+            id: id,
+            todo: (data && data.todo) || null,
+            messages: (data && data.messages) || [],
+            events: (data && data.events) || [],
+            caseId: (data && data.caseId) || '',
+            draft: (data && data.draft) || null,
+            keyMessages: (data && data.keyMessages) || [],
+            loading: false,
+            error: ''
+          });
+        } catch (caught) {
+          if (accept()) setDetail((prev) => Object.assign({}, prev, { loading: false, error: errorText(caught) }));
+        }
+      }, []);
+
+      const select = useCallback((id) => {
+        setSelectedId(id);
+        setReceipt(null);
+        setSendIssue(null);
+        setDiagOpen(false);
+        setTimelineOpen(false);
+      }, []);
+
+      // 列表变化时保持选中：优先保留当前项，否则选第一条
+      useEffect(() => {
+        if (tab === 'attention') return;
+        if (!list.length) {
+          if (selectedId) setSelectedId('');
+          return;
+        }
+        if (!list.some((item) => item.id === selectedId)) setSelectedId(list[0].id);
+      }, [list, tab, selectedId]);
+
+      // 输入关键词时防抖，避免每敲一个字就打一次库
+      useEffect(() => {
+        if (!active) return undefined;
+        const timer = setTimeout(() => loadList(), keyword.trim() ? 400 : 0);
+        return () => clearTimeout(timer);
+      }, [loadList, active, keyword]);
+
+      useEffect(() => {
+        if (!active) return;
+        refreshCounts();
+      }, [active, refreshCounts, tab]);
+
+      useEffect(() => {
+        if (!active || !selectedId) return;
+        loadDetail(selectedId);
+      }, [active, selectedId, loadDetail]);
+
+      // 详情回到本地编辑态：未保存的人工修改不被服务端文本覆盖
+      useEffect(() => {
+        const todo = detail.todo;
+        if (!todo) return;
+        const draft = detail.draft;
+        const text = draft ? String(draft.replyText || '') : '';
+        const stale = Boolean(draft && todo.version && draft.basedOnVersion && Number(draft.basedOnVersion) !== Number(todo.version));
+        setReply((prev) => {
+          if (prev.todoId === todo.id && prev.dirty) {
+            return Object.assign({}, prev, { stale: stale });
+          }
+          return {
+            todoId: todo.id,
+            draftId: draft ? draft.id : '',
+            text: text,
+            base: text,
+            dirty: false,
+            savedAt: draft ? Number(draft.createdAt) || 0 : 0,
+            stale: stale
+          };
+        });
+      }, [detail.id, detail.draft, detail.todo]);
+
+      const refreshAll = useCallback(async () => {
+        await loadList(true);
+        await refreshCounts();
+        app.refreshStatus();
+      }, [loadList, refreshCounts, app]);
+
+      /** 扫描：消费增量队列，不再重扫全部历史。 */
+      const scan = useCallback(async () => {
+        setOp((prev) => Object.assign({}, prev, { scanning: true }));
+        try {
+          const result = await call('scanTodos', {});
+          if (result && result.skipped) {
+            notify({ tone: 'warning', text: '已有一轮分析在进行，稍后自动刷新' });
+          } else {
+            const created = Number((result && result.created) || 0);
+            const merged = Number((result && result.merged) || 0);
+            const attentionCount = Number((result && result.attention) || 0);
+            notify({
+              tone: created ? 'success' : 'info',
+              text: '分析完成：新建 ' + created + '、并入 ' + merged + '、关注摘要 +' + attentionCount
+                + (result && result.expired ? '、过期 ' + result.expired : '')
+            });
+          }
+          await refreshAll();
+          if (selectedId) await loadDetail(selectedId);
+        } catch (caught) {
+          notify({ tone: 'error', text: '分析失败：' + errorText(caught) });
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { scanning: false }));
+        }
+      }, [notify, refreshAll, selectedId, loadDetail]);
+
+      /** 办理：在原事项上生成回复，不跳页。 */
+      const analyze = useCallback(async (mode) => {
+        const todo = detailRef.current.todo;
+        if (!todo) return null;
+        setOp((prev) => Object.assign({}, prev, { analyzing: true }));
+        setSendIssue(null);
+        try {
+          const data = await call('analyzeTodo', { todoId: todo.id, mode: mode || 'answer' });
+          await loadDetail(todo.id);
+          await loadList(true);
+          await refreshCounts();
+          notify({ tone: 'success', text: mode === 'followup' ? '已生成追问草稿' : '已生成回复草稿，可直接编辑后发送' });
+          return data;
+        } catch (caught) {
+          notify({ tone: 'error', text: '生成回复失败：' + errorText(caught) });
+          return null;
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { analyzing: false }));
+        }
+      }, [loadDetail, loadList, refreshCounts, notify]);
+
+      /** 人工起草：不强制经过 AI。 */
+      const manual = useCallback(async () => {
+        const todo = detailRef.current.todo;
+        if (!todo) return;
+        setOp((prev) => Object.assign({}, prev, { analyzing: true }));
+        try {
+          await call('manualDraft', { todoId: todo.id, replyText: '' });
+          await loadDetail(todo.id);
+          notify({ tone: 'info', text: '已新建人工草稿，直接在右侧输入即可' });
+        } catch (caught) {
+          notify({ tone: 'error', text: '新建草稿失败：' + errorText(caught) });
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { analyzing: false }));
+        }
+      }, [loadDetail, notify]);
+
+      const setReplyText = useCallback((text) => {
+        setReply((prev) => Object.assign({}, prev, { text: text, dirty: text !== prev.base }));
+      }, []);
+
+      const save = useCallback(async () => {
+        const current = replyRef.current;
+        const draft = detailRef.current.draft;
+        if (!draft || !current.dirty) return { ok: true };
+        setOp((prev) => Object.assign({}, prev, { saving: true }));
+        try {
+          const updated = await call('updateDraft', { draftId: draft.id, replyText: current.text });
+          setReply((prev) => Object.assign({}, prev, {
+            base: current.text,
+            dirty: false,
+            savedAt: Date.now(),
+            draftId: updated ? updated.id : prev.draftId
+          }));
+          if (updated) setDetail((prev) => Object.assign({}, prev, { draft: updated }));
+          app.setDirty('workbench-draft', false);
+          return { ok: true, draft: updated };
+        } catch (caught) {
+          notify({ tone: 'error', text: '保存失败（尚未外发）：' + errorText(caught) });
+          return { ok: false, error: errorText(caught) };
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { saving: false }));
+        }
+      }, [app, notify]);
+
+      /** 发送：先保存正文，再带版本校验外发。 */
+      const send = useCallback(async (sendOptions) => {
+        const current = replyRef.current;
+        const item = detailRef.current;
+        const draft = item.draft;
+        if (!draft) return { ok: false, error: '还没有草稿，先点「办理」或「人工起草」' };
+        const opts = sendOptions || {};
+        setOp((prev) => Object.assign({}, prev, { sending: true }));
+        setSendIssue(null);
+        try {
+          let draftVersion = Number(draft.version) || 1;
+          if (current.dirty) {
+            const updated = await call('updateDraft', { draftId: draft.id, replyText: current.text });
+            draftVersion = Number(updated && updated.version) || draftVersion;
+            setReply((prev) => Object.assign({}, prev, { base: current.text, dirty: false, savedAt: Date.now() }));
+          }
+          const result = await call('sendDraft', {
+            draftId: draft.id,
+            confirm: true,
+            basedOnVersion: draftVersion,
+            acceptStale: Boolean(opts.acceptStale),
+            forceLong: Boolean(opts.forceLong)
+          });
+          if (result && result.ok) {
+            const title = item.todo ? item.todo.conversationTitle : '';
+            setReceipt({ at: Date.now(), messageUId: result.messageUId || '', title: title, duplicate: Boolean(result.duplicate) });
+            setSendIssue(null);
+            await loadDetail(item.id);
+            await loadList(true);
+            await refreshCounts();
+            notify({ tone: 'success', text: '已发送到「' + (title || '目标会话') + '」，事项进入等待' });
+            return result;
+          }
+          const issue = { code: result && result.code, message: (result && result.message) || '发送失败' };
+          setSendIssue(issue);
+          return { ok: false, error: issue.message, code: issue.code };
+        } catch (caught) {
+          const message = errorText(caught);
+          // 抛出来的异常代表结果未知：必须保留人工文本并阻断重试
+          setSendIssue({ code: 'UNKNOWN', message: message });
+          notify({ tone: 'error', text: '发送结果未知：' + message });
+          return { ok: false, error: message, code: 'UNKNOWN' };
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { sending: false }));
+        }
+      }, [loadDetail, loadList, refreshCounts, notify]);
+
+      const statusAction = useCallback(async (action, payload) => {
+        const todo = detailRef.current.todo;
+        if (!todo) return;
+        setOp((prev) => Object.assign({}, prev, { busyId: todo.id }));
+        try {
+          if (action === 'snooze') await call('snoozeTodo', { todoId: todo.id, minutes: payload || 60 });
+          else if (action === 'complete') await call('completeTodo', { todoId: todo.id });
+          else if (action === 'restore') await call('restoreTodo', { todoId: todo.id });
+          else if (action === 'dismiss') await call('dismissTodo', Object.assign({ todoId: todo.id }, payload || {}));
+          else if (action === 'split') await call('splitTodo', { todoId: todo.id, messageUid: payload });
+          const labels = { snooze: '已稍后，到点自动回到待处理', complete: '已标记完成', restore: '已恢复到待处理', dismiss: '已忽略', split: '已拆分为新事项' };
+          notify({ tone: 'success', text: labels[action] || '已更新' });
+          await loadDetail(todo.id);
+          await loadList(true);
+          await refreshCounts();
+        } catch (caught) {
+          notify({ tone: 'error', text: '操作失败：' + errorText(caught) });
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { busyId: '' }));
+        }
+      }, [loadDetail, loadList, refreshCounts, notify]);
+
+      /** 列表快捷忽略：只关闭当前事项，不创建会话级抑制。 */
+      const dismissItem = useCallback(async (todo) => {
+        if (!todo || !todo.id) return false;
+        setOp((prev) => Object.assign({}, prev, { busyId: todo.id }));
+        try {
+          await call('dismissTodo', {
+            todoId: todo.id,
+            scope: 'todo',
+            days: 0,
+            reason: '列表快捷忽略'
+          });
+          setDismissal({ todo: todo, undoing: false, error: '' });
+          notify({ tone: 'success', text: '已忽略当前事项，可在队列上方撤销' });
+          if (detailRef.current.id === todo.id) {
+            setSelectedId('');
+            setDetail({ id: '', todo: null, messages: [], events: [], draft: null, keyMessages: [], loading: false, error: '' });
+          }
+          await loadList(true);
+          await refreshCounts();
+          return true;
+        } catch (caught) {
+          notify({ tone: 'error', text: '忽略失败：' + errorText(caught) });
+          return false;
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { busyId: '' }));
+        }
+      }, [loadList, refreshCounts, notify]);
+
+      /** 撤销快捷忽略：恢复事项并清理对应的单事项规则。 */
+      const undoDismissal = useCallback(async () => {
+        if (!dismissal || dismissal.undoing || !dismissal.todo) return;
+        const todo = dismissal.todo;
+        setDismissal((prev) => prev ? Object.assign({}, prev, { undoing: true, error: '' }) : prev);
+        setOp((prev) => Object.assign({}, prev, { busyId: todo.id }));
+        try {
+          await call('restoreTodo', { todoId: todo.id });
+          setDismissal(null);
+          notify({ tone: 'success', text: '已撤销忽略，事项回到待处理' });
+          await loadList(true);
+          await refreshCounts();
+        } catch (caught) {
+          const message = errorText(caught);
+          setDismissal((prev) => prev ? Object.assign({}, prev, { undoing: false, error: message }) : prev);
+          notify({ tone: 'error', text: '撤销失败：' + message });
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { busyId: '' }));
+        }
+      }, [dismissal, loadList, refreshCounts, notify]);
+
+      /** 高级操作：仍按原确认弹窗忽略整个会话，不与单事项快捷忽略混用。 */
+      const dismissConversation = useCallback(async (todo, params) => {
+        if (!todo || !todo.id) return false;
+        setOp((prev) => Object.assign({}, prev, { busyId: todo.id }));
+        try {
+          await call('dismissTodo', Object.assign({}, params || {}, { todoId: todo.id, scope: 'conversation' }));
+          setDismissal(null);
+          notify({ tone: 'success', text: '已忽略整个会话，可在「忽略规则」里恢复提醒' });
+          await loadList(true);
+          await refreshCounts();
+          if (detailRef.current.id === todo.id) await loadDetail(todo.id);
+          return true;
+        } catch (caught) {
+          notify({ tone: 'error', text: '忽略失败：' + errorText(caught) });
+          return false;
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { busyId: '' }));
+        }
+      }, [loadDetail, loadList, refreshCounts, notify]);
+
+      const selected = useMemo(() => list.find((item) => item.id === selectedId) || null, [list, selectedId]);
+      const replyLength = String(reply.text || '').trim().length;
+      const limit = replyLimitOf(detail.draft ? detail.draft.mode : 'answer');
+
+      return {
+        tab: tab, setTab: setTab,
+        keyword: keyword, setKeyword: setKeyword,
+        sort: sort, setSort: setSort,
+        sourceType: sourceType, setSourceType: setSourceType,
+        tabs: WORK_TABS,
+        list: list, loading: loading, error: error,
+        counts: counts, attention: attention,
+        selectedId: selectedId, selected: selected, select: select,
+        detail: detail, reply: reply, setReplyText: setReplyText,
+        replyLength: replyLength, limit: limit,
+        op: op, receipt: receipt, sendIssue: sendIssue, setSendIssue: setSendIssue,
+        dismissal: dismissal, dismissItem: dismissItem, undoDismissal: undoDismissal,
+        clearDismissal: () => setDismissal(null),
+        diagOpen: diagOpen, toggleDiag: () => setDiagOpen((value) => !value),
+        timelineOpen: timelineOpen, toggleTimeline: () => setTimelineOpen((value) => !value),
+        loadList: loadList, loadDetail: loadDetail, refreshCounts: refreshCounts,
+        scan: scan, analyze: analyze, manual: manual, save: save, send: send, statusAction: statusAction,
+        dismissTodo: dismissConversation
+      };
+    }
+    // ======================================================================
     // 工作模块：待办队列与详情
     // ======================================================================
     function TodoQueue(props) {
@@ -1761,7 +2267,7 @@ window.__ModuleLoader__.load({
       const code = looksLikeStack(message.text);
       const lines = String(message.text || '').split('\n');
       const long = lines.length > 12 || String(message.text || '').length > 600;
-      return h('div', { className: 'epcp-msg' + (mine ? ' isMine' : '') },
+      return h('div', { className: 'epcp-msgRow' + (mine ? ' isMine' : '') },
         h('div', { className: 'epcp-msgAvatar', 'aria-hidden': 'true' }, (message.from || '?').slice(0, 1)),
         h('div', { className: 'epcp-msgMain' },
           h('div', { className: 'epcp-msgMeta' },
@@ -1881,6 +2387,473 @@ window.__ModuleLoader__.load({
             h(Button, { icon: 'download', onClick: () => app.openDialog({ type: 'export' }) }, '导出…')
           )
         )
+      );
+    }
+
+    // ======================================================================
+    // 事项工作台：队列与右侧原位办理
+    // ======================================================================
+    function ItemQueue(props) {
+      const app = props.app;
+      const wb = props.wb;
+      const bodyRef = useRef(null);
+      useKeepScroll(bodyRef, props.visible !== false);
+      const items = wb.list;
+      const inactive = Boolean(wb.loading) && !items.length;
+      const filtering = Boolean(wb.keyword.trim() || wb.sourceType !== 'all');
+
+      const onKeyDown = (event) => {
+        if (!items.length) return;
+        const index = Math.max(0, items.findIndex((item) => item.id === wb.selectedId));
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault();
+          const next = event.key === 'ArrowDown'
+            ? Math.min(items.length - 1, index + 1)
+            : Math.max(0, index - 1);
+          if (items[next]) {
+            wb.select(items[next].id);
+            const node = bodyRef.current && bodyRef.current.querySelector('[data-item-id="' + items[next].id + '"]');
+            if (node && node.scrollIntoView) node.scrollIntoView({ block: 'nearest' });
+          }
+          return;
+        }
+        if (event.key === 'Enter' && items[index]) {
+          event.preventDefault();
+          wb.select(items[index].id);
+        }
+      };
+
+      return h('div', { className: 'epcp-pane epcp-queue' },
+        h('div', { className: 'epcp-paneHead' },
+          h('div', { className: 'epcp-paneTitle' }, '事项队列',
+            h('span', { className: 'epcp-paneSub' }, String(items.length) + ' 项')
+          ),
+          h('div', { className: 'epcp-paneActions' },
+            h(IconButton, { icon: 'filter', label: '忽略规则（恢复提醒）', onClick: () => app.openDialog({ type: 'suppressions' }) }),
+            h(Button, {
+              size: 'sm',
+              icon: 'sync',
+              loading: wb.op.scanning,
+              busyText: '分析中',
+              onClick: wb.scan,
+              title: '只处理还没分析过的新消息，不再重扫全部历史'
+            }, '分析新消息')
+          )
+        ),
+        h('div', { className: 'epcp-filters' },
+          h('div', { className: 'epcp-sourceFilter' },
+            h(Segmented, {
+              label: '按会话类型筛选事项',
+              value: wb.sourceType,
+              options: SOURCE_TYPE_OPTIONS,
+              onChange: wb.setSourceType
+            })
+          ),
+          h('div', { className: 'epcp-row' },
+            h('input', {
+              className: 'epcp-input epcp-grow',
+              type: 'search',
+              placeholder: '搜索事项标题或项目',
+              'aria-label': '搜索事项',
+              value: wb.keyword,
+              onChange: (event) => wb.setKeyword(event.target.value)
+            }),
+            h('select', {
+              className: 'epcp-select',
+              'aria-label': '排序方式',
+              value: wb.sort,
+              onChange: (event) => wb.setSort(event.target.value)
+            },
+              h('option', { value: 'queue' }, '等最久的优先'),
+              h('option', { value: 'recent' }, '最近更新')
+            )
+          )
+        ),
+        h('div', { className: 'epcp-paneBody', ref: bodyRef, onKeyDown: onKeyDown },
+          wb.error ? h(InlineAlert, {
+            tone: 'error',
+            title: '事项加载失败',
+            actions: h(Button, { size: 'sm', icon: 'sync', onClick: () => wb.loadList() }, '重试')
+          }, wb.error) : null,
+          inactive ? h(Skeleton, { rows: 5, label: '正在读取事项队列…' }) : null,
+          !inactive && !wb.error && !items.length
+            ? h(EmptyState, {
+              icon: 'todo',
+              title: filtering ? '没有符合条件的事项' : '没有需要处理的事项',
+              description: filtering
+                ? '换个关键词或分类，或切到「等待 / 稍后 / 关注」看看。'
+                : '新消息会先做增量分析；需要我推进的才会出现在这里，其余留在关注摘要。',
+              action: filtering
+                ? h(Button, { size: 'sm', onClick: () => { wb.setKeyword(''); wb.setSourceType('all'); } }, '清空筛选')
+                : h(Button, { size: 'sm', variant: 'primary', icon: 'sync', loading: wb.op.scanning, onClick: wb.scan }, '分析新消息')
+            })
+            : null,
+          wb.dismissal ? h('div', { className: 'epcp-undoBar', role: 'status', 'aria-live': 'polite' },
+            h('div', { className: 'epcp-undoText' },
+              h('div', { className: 'epcp-undoTitle' }, '已忽略当前事项'),
+              h('div', null, excerpt(wb.dismissal.todo && wb.dismissal.todo.title, 46) || '（无标题）', ' · 不影响该会话后续新事项'),
+              wb.dismissal.error ? h('div', { className: 'epcp-undoError' }, '撤销失败：' + wb.dismissal.error) : null
+            ),
+            h(Button, {
+              size: 'sm',
+              icon: 'restore',
+              loading: wb.dismissal.undoing,
+              busyText: '撤销中',
+              onClick: wb.undoDismissal
+            }, '撤销'),
+            h(IconButton, { icon: 'close', label: '关闭忽略提示', onClick: wb.clearDismissal })
+          ) : null,
+          h('div', { className: 'epcp-list', role: 'list' },
+            items.map((item) => {
+              const status = itemStatusMeta(item.status);
+              const selected = wb.selectedId === item.id;
+              const itemBusy = wb.op.busyId === item.id;
+              return h('div', { key: item.id, role: 'listitem', className: 'epcp-itemCard' + (selected ? ' is-selected' : '') },
+                h('button', {
+                  type: 'button',
+                  className: 'epcp-item',
+                  'data-item-id': item.id,
+                  'aria-current': selected ? 'true' : undefined,
+                  onClick: () => wb.select(item.id),
+                  title: item.title
+                },
+                  h('div', { className: 'epcp-itemHead' },
+                    h('span', { className: 'epcp-itemTitle' }, item.title || '（无标题）'),
+                    h('span', { className: 'epcp-itemTime' }, relTime(item.lastActivityAt))
+                  ),
+                  item.summary ? h('span', { className: 'epcp-itemPreview' }, item.summary) : null,
+                  h('span', { className: 'epcp-itemTags' },
+                    h(Badge, { icon: Number(item.conversationType) === 3 ? 'chat' : 'user' }, conversationKindLabel(item)),
+                    item.project ? h(Badge, { tone: 'brand' }, projectName(app.projects, item.project)) : null,
+                    h(Badge, { tone: status.tone }, status.label),
+                    item.quiet ? h(Badge, { tone: 'warning' }, '免打扰') : null,
+                    h('span', { className: 'epcp-meta' }, waitText(item)),
+                    item.hasUpdate ? h(Badge, { tone: 'warning' }, '有更新') : null
+                  )
+                ),
+                h('div', { className: 'epcp-itemQuick' },
+                  h(Button, {
+                    size: 'sm',
+                    variant: 'ghost',
+                    icon: 'trash',
+                    loading: itemBusy,
+                    busyText: '处理中',
+                    disabled: Boolean(wb.op.busyId) && !itemBusy,
+                    title: '只忽略当前事项，不屏蔽该会话',
+                    'aria-label': '忽略事项：' + (item.title || '无标题'),
+                    onClick: () => wb.dismissItem(item)
+                  }, '忽略')
+                )
+              );
+            })
+          )
+        )
+      );
+    }
+
+    function AttentionPane(props) {
+      const wb = props.wb;
+      const groups = wb.attention;
+      return h('div', { className: 'epcp-pane epcp-detail' },
+        h('div', { className: 'epcp-detailHead' },
+          h('h2', { className: 'epcp-detailTitle' }, '关注摘要'),
+          h('div', { className: 'epcp-detailMeta' },
+            h('span', null, '免打扰群与普通群里的弱信号，不进主队列，也不弹提醒。'),
+            h('span', null, '共 ' + groups.length + ' 个会话')
+          )
+        ),
+        h('div', { className: 'epcp-detailBody' },
+          !groups.length ? h(Placeholder, { icon: 'bell' }, '暂时没有需要关注的弱信号。') : null,
+          groups.map((group) => h('section', { key: group.conversationId, className: 'epcp-section' },
+            h('div', { className: 'epcp-sectionTitle' },
+              (group.conversationType === 1 ? '私聊 · ' : '群聊 · ') + (group.conversationTitle || '未知会话'),
+              h('span', { className: 'epcp-sectionSub' }, group.count + ' 条 · ' + relTime(group.lastAt))
+            ),
+            h('div', { className: 'epcp-msgRows' },
+              (group.items || []).map((item) => h('div', { key: item.uid, className: 'epcp-msgRow' },
+                h('div', { className: 'epcp-msgRowHead' },
+                  h('span', { className: 'epcp-msgRowFrom' }, item.senderName || '对方'),
+                  h('span', { className: 'epcp-meta' }, fmtTime(item.sentTime)),
+                  item.reason ? h('span', { className: 'epcp-meta' }, '· ' + item.reason) : null
+                ),
+                h('div', { className: 'epcp-msgText' }, item.text)
+              ))
+            )
+          ))
+        )
+      );
+    }
+
+    /** 回复区：默认就是最终 IM 正文，内部诊断不进入这里。 */
+    function ReplyPanel(props) {
+      const app = props.app;
+      const wb = props.wb;
+      const todo = wb.detail.todo;
+      const draft = wb.detail.draft;
+      const textRef = useRef(null);
+      const length = wb.replyLength;
+      const over = length > wb.limit;
+      const busy = wb.op.analyzing || wb.op.sending;
+      const target = todo ? todo.conversationTitle || '该会话' : '';
+      const issue = wb.sendIssue;
+
+      const onKeyDown = (event) => {
+        if ((event.ctrlKey || event.metaKey) && (event.key === 's' || event.key === 'S')) {
+          event.preventDefault();
+          wb.save();
+          return;
+        }
+        if (event.key === 'Escape') {
+          if (wb.diagOpen) {
+            event.preventDefault();
+            wb.toggleDiag();
+          }
+        }
+      };
+
+      if (!draft) {
+        return h('div', { className: 'epcp-reply' },
+          h('div', { className: 'epcp-sectionTitle' }, '回复', h('span', { className: 'epcp-sectionSub' }, '办理是动作，不需要跳页')),
+          h('div', { className: 'epcp-row' },
+            h(Button, {
+              variant: 'primary',
+              icon: 'sparkles',
+              loading: wb.op.analyzing,
+              busyText: '正在分析…',
+              onClick: () => wb.analyze('answer'),
+              title: '在原事项上生成可直接发送的短回复'
+            }, '办理并生成回复'),
+            h(Button, { size: 'md', icon: 'code', disabled: busy, onClick: wb.manual }, '人工起草'),
+            h(Button, { size: 'md', icon: 'chat', disabled: busy, onClick: () => wb.analyze('followup') }, '先追问')
+          ),
+          h('p', { className: 'epcp-meta' }, '生成后默认只有一段 200 字以内的 IM 正文；文件行号与分析结论留在下方诊断区，不会外发。')
+        );
+      }
+
+      return h('div', { className: 'epcp-reply' },
+        h('div', { className: 'epcp-sectionTitle' },
+          '建议回复',
+          h('span', { className: 'epcp-sectionSub' }, '可直接编辑，默认就是最终 IM 正文'),
+          draft.mode === 'legacy' ? h(Badge, { tone: 'warning' }, '旧版长草稿') : null
+        ),
+        wb.reply.stale
+          ? h(InlineAlert, { tone: 'warning', title: '事项有新消息' }, '草稿基于较早的上下文，发送前请重新核对内容。')
+          : null,
+        h('textarea', {
+          ref: textRef,
+          className: 'epcp-textarea epcp-replyInput',
+          value: wb.reply.text,
+          rows: 6,
+          placeholder: '写一句能直接发出去的话，通常 80–160 字就够了',
+          'aria-label': '回复正文',
+          disabled: busy,
+          onChange: (event) => wb.setReplyText(event.target.value),
+          onKeyDown: onKeyDown
+        }),
+        h('div', { className: 'epcp-replyFoot' },
+          h('span', { className: 'epcp-meta' }, '发送到：' + (target || '未确定会话')),
+          h('span', { className: 'epcp-meta ' + (over ? 'is-warn' : '') }, length + ' / ' + wb.limit + ' 字'),
+          h('span', { className: 'epcp-meta' },
+            wb.op.saving ? '保存中…' : wb.reply.dirty ? '未保存' : (wb.reply.savedAt ? '已保存 ' + fmtClock(wb.reply.savedAt) : '未修改')
+          )
+        ),
+        h('div', { className: 'epcp-row' },
+          h(Button, {
+            variant: 'primary',
+            icon: 'send',
+            loading: wb.op.sending,
+            busyText: '正在发送…',
+            disabled: busy || !String(wb.reply.text || '').trim(),
+            onClick: () => app.openSendPreview(),
+            title: '发送前会展示最终全文与目标会话'
+          }, '发送到「' + (target || '会话') + '」'),
+          h(Button, { size: 'md', icon: 'save', loading: wb.op.saving, disabled: busy || !wb.reply.dirty, onClick: wb.save }, '保存'),
+          h(Button, { size: 'md', icon: 'chat', disabled: busy, onClick: () => wb.analyze('followup') }, '改为追问'),
+          h(Button, { size: 'md', icon: 'restore', disabled: busy, onClick: () => wb.analyze('answer') }, '重新生成')
+        ),
+        issue
+          ? h(InlineAlert, {
+            tone: issue.code === 'UNKNOWN' ? 'error' : 'warning',
+            title: issue.code === 'UNKNOWN' ? '发送结果未知' : '发送前需要确认',
+            actions: issue.code === 'TOO_LONG'
+              ? h(Button, { size: 'sm', variant: 'danger', onClick: () => wb.send({ forceLong: true }) }, '仍然发送')
+              : (issue.code === 'STALE_TODO' || issue.code === 'STALE_DRAFT')
+                ? h(Button, { size: 'sm', variant: 'danger', onClick: () => wb.send({ acceptStale: true }) }, '我已核对，仍然发送')
+                : null
+          }, issue.code === 'UNKNOWN'
+            ? issue.message + ' 请先在客户端核对是否已发出、查审计记录，不要直接重试。正文已保留在输入框。'
+            : issue.message)
+          : null,
+        wb.receipt
+          ? h('div', { className: 'epcp-receipt' },
+            h(Icon, { name: 'check', size: 14 }),
+            h('span', null, '已发送到「' + (wb.receipt.title || target) + '」 · ' + fmtClock(wb.receipt.at)),
+            wb.receipt.messageUId ? h('span', { className: 'epcp-meta' }, '消息号 ' + wb.receipt.messageUId.slice(0, 12)) : null,
+            wb.receipt.duplicate ? h(Badge, null, '内容重复，已按幂等处理') : null
+          )
+          : null
+      );
+    }
+
+    /** 内部诊断：默认折叠，代码依据不外发。 */
+    function DiagnosisPanel(props) {
+      const wb = props.wb;
+      const draft = wb.detail.draft;
+      const summary = (draft && draft.internalSummary) || [];
+      const missing = (draft && draft.missing) || [];
+      const evidence = (draft && draft.evidence) || [];
+      if (!draft) return null;
+      return h('div', { className: 'epcp-diag' },
+        h('button', {
+          type: 'button',
+          className: 'epcp-diagToggle',
+          'aria-expanded': wb.diagOpen ? 'true' : 'false',
+          onClick: wb.toggleDiag
+        },
+          h(Icon, { name: wb.diagOpen ? 'down' : 'right', size: 14 }),
+          '内部诊断与代码证据',
+          h('span', { className: 'epcp-meta' }, summary.length + ' 条结论 · ' + evidence.length + ' 处依据'),
+          h('span', { className: 'epcp-meta' }, '（默认不进入发送正文）')
+        ),
+        wb.diagOpen
+          ? h('div', { className: 'epcp-diagBody' },
+            summary.length
+              ? h('ul', { className: 'epcp-diagList' }, summary.slice(0, 3).map((line, index) => h('li', { key: 'sum-' + index }, line)))
+              : h('p', { className: 'epcp-meta' }, '这次没有可用的内部结论。'),
+            missing.length
+              ? h('div', { className: 'epcp-section' },
+                h('div', { className: 'epcp-sectionTitle' }, '待确认'),
+                h('ul', { className: 'epcp-diagList' }, missing.slice(0, 2).map((line, index) => h('li', { key: 'miss-' + index }, line)))
+              )
+              : null,
+            evidence.length
+              ? h('div', { className: 'epcp-section' },
+                h('div', { className: 'epcp-sectionTitle' }, '代码依据', h('span', { className: 'epcp-sectionSub' }, '文件:行号，可点击复制')),
+                h('div', { className: 'epcp-evidence' },
+                  evidence.slice(0, 8).map((hit, index) => h('button', {
+                    key: 'ev-' + index,
+                    type: 'button',
+                    className: 'epcp-evidenceItem',
+                    title: '点击复制 文件:行号',
+                    onClick: () => {
+                      const text = (hit.relative || hit.file || '') + ':' + (hit.line || '');
+                      copyText(text).then((ok) => props.app.notify({
+                        tone: ok ? 'success' : 'warning',
+                        text: ok ? '已复制 ' + text : '复制失败，请手动记录 ' + text
+                      }));
+                    }
+                  },
+                    h('span', { className: 'epcp-evidenceLoc' }, (hit.relative || hit.file || '') + ':' + (hit.line || '')),
+                    h('span', { className: 'epcp-evidenceText' }, String(hit.text || '').slice(0, 120))
+                  ))
+                )
+              )
+              : null,
+            draft.aiMeta && draft.aiMeta.degraded
+              ? h('p', { className: 'epcp-meta is-warn' }, '这条草稿是规则兜底生成（模型不可用），发送前请逐条核对。')
+              : null
+          )
+          : null
+      );
+    }
+
+    function ItemDetail(props) {
+      const app = props.app;
+      const wb = props.wb;
+      const todo = wb.detail.todo;
+      const bodyRef = useRef(null);
+      useKeepScroll(bodyRef, props.visible !== false);
+
+      if (wb.detail.error) {
+        return h('div', { className: 'epcp-pane epcp-detail' },
+          h(InlineAlert, {
+            tone: 'error',
+            title: '事项详情加载失败',
+            actions: h(Button, { size: 'sm', icon: 'sync', onClick: () => wb.loadDetail(wb.selectedId) }, '重试')
+          }, wb.detail.error)
+        );
+      }
+      if (!todo) {
+        return h('div', { className: 'epcp-pane epcp-detail' },
+          wb.detail.loading
+            ? h('div', { className: 'epcp-detailBody' }, h(Skeleton, { rows: 6, label: '正在读取事项…' }))
+            : h(Placeholder, { icon: 'todo' }, '选中左侧任意事项：右侧会立即显示需要我做什么、最近关键消息和可发送的回复。')
+        );
+      }
+      const status = itemStatusMeta(todo.status);
+      const messages = wb.detail.messages || [];
+      const keyMessages = (wb.detail.keyMessages && wb.detail.keyMessages.length ? wb.detail.keyMessages : messages.slice(-3));
+      const busy = wb.op.busyId === todo.id || wb.op.analyzing || wb.op.sending;
+
+      return h('div', { className: 'epcp-pane epcp-detail' },
+        h('div', { className: 'epcp-detailHead' },
+          h('h2', { className: 'epcp-detailTitle' }, todo.title || '（无标题）'),
+          h('div', { className: 'epcp-detailMeta' },
+            h('span', null, conversationKindLabel(todo) + ' · ' + (todo.conversationTitle || '未知会话')),
+            h(Badge, { tone: status.tone }, status.label),
+            todo.quiet ? h(Badge, { tone: 'warning' }, '免打扰') : null,
+            todo.project ? h(Badge, { tone: 'brand' }, projectName(app.projects, todo.project)) : null,
+            h('span', null, waitText(todo)),
+            h('span', null, '版本 ' + todo.version)
+          )
+        ),
+        h('div', { className: 'epcp-detailBody', ref: bodyRef },
+          h('section', { className: 'epcp-section' },
+            h('div', { className: 'epcp-sectionTitle' }, '需要我做什么'),
+            h('div', { className: 'epcp-quote' }, todo.ask || todo.summary || '（没有可用摘要）')
+          ),
+          h('section', { className: 'epcp-section' },
+            h('div', { className: 'epcp-sectionTitle' },
+              '最近关键消息',
+              h('span', { className: 'epcp-sectionSub' }, '按时间顺序'),
+              h(Button, {
+                size: 'sm',
+                icon: wb.timelineOpen ? 'down' : 'right',
+                onClick: wb.toggleTimeline
+              }, wb.timelineOpen ? '收起时间线' : '完整时间线（' + messages.length + '）')
+            ),
+            (wb.timelineOpen ? messages : keyMessages).slice(-12).map((message, index) => h('div', {
+              key: (message.uid || 'm') + '-' + index,
+              className: 'epcp-msgRow' + (message.relation === 'reply' ? ' is-mine' : '')
+            },
+              h('div', { className: 'epcp-msgRowHead' },
+                h('span', { className: 'epcp-msgRowFrom' }, message.senderName || (message.direction === 1 ? '我' : '对方')),
+                h('span', { className: 'epcp-meta' }, fmtTime(message.sentTime)),
+                message.relation && message.relation !== 'source'
+                  ? h('span', { className: 'epcp-meta' }, '· ' + (RELATION_LABEL[message.relation] || '关联'))
+                  : null
+              ),
+              h('div', { className: 'epcp-msgText' }, message.text || '（空消息）')
+            )),
+            !messages.length ? h('p', { className: 'epcp-meta' }, '这条事项还没有关联到具体消息。') : null
+          ),
+          h(ReplyPanel, { app: app, wb: wb }),
+          h(DiagnosisPanel, { app: app, wb: wb }),
+          h('section', { className: 'epcp-section' },
+            h('div', { className: 'epcp-sectionTitle' }, '更多操作'),
+            h('div', { className: 'epcp-row' },
+              h(Button, { size: 'sm', icon: 'clock', disabled: busy, onClick: () => wb.statusAction('snooze', 60) }, '稍后 1 小时'),
+              h(Button, { size: 'sm', icon: 'flag', disabled: busy, onClick: () => wb.statusAction('snooze', 60 * 24) }, '明天再看'),
+              h(Button, { size: 'sm', icon: 'check', disabled: busy, onClick: () => wb.statusAction('complete') }, '完成'),
+              todo.status === 'expired' || todo.status === 'done' || todo.status === 'dismissed'
+                ? h(Button, { size: 'sm', icon: 'restore', disabled: busy, onClick: () => wb.statusAction('restore') }, '恢复')
+                : null,
+              h(Button, { size: 'sm', icon: 'trash', disabled: busy, onClick: () => wb.dismissItem(todo) }, '忽略当前事项'),
+              h(Button, { size: 'sm', icon: 'bell', disabled: busy, onClick: () => app.openDialog({ type: 'dismiss', todo: todo }) }, '忽略整个会话…'),
+              h(Button, { size: 'sm', icon: 'external', onClick: () => app.showConversation(todo.conversationId) }, '查看完整会话')
+            )
+          )
+        )
+      );
+    }
+
+    function WorkItemBench(props) {
+      if (props.wb.tab === 'attention') {
+        return h('div', { className: 'epcp-split' }, h(AttentionPane, { wb: props.wb }));
+      }
+      return h('div', { className: 'epcp-split' },
+        h(ItemQueue, { app: props.app, wb: props.wb, visible: props.visible }),
+        h(ItemDetail, { app: props.app, wb: props.wb, visible: props.visible })
       );
     }
 
@@ -2225,7 +3198,7 @@ window.__ModuleLoader__.load({
           messages.length
             ? h('div', null, messages.map((message, index) => h('div', {
               key: message.uid || String(index),
-              className: 'epcp-msg' + (message.from === '我' ? ' isMine' : ''),
+              className: 'epcp-msgRow' + (message.from === '我' ? ' isMine' : ''),
               style: { gridTemplateColumns: '1fr' }
             },
               h('div', { className: 'epcp-msgMain' },
@@ -2781,6 +3754,7 @@ window.__ModuleLoader__.load({
                   h('tr', null,
                     h('th', { className: 'is-num', scope: 'col' }, '序号'),
                     h('th', { scope: 'col', style: { width: '260px' } }, '任务名称'),
+                    h('th', { className: 'is-source', scope: 'col' }, '来源'),
                     h('th', { scope: 'col' }, '工作内容'),
                     h('th', { scope: 'col', style: { width: '88px' } }, '状态'),
                     h('th', { className: 'is-ops', scope: 'col' }, '操作')
@@ -2791,6 +3765,17 @@ window.__ModuleLoader__.load({
                     h('tr', null,
                       h('td', { className: 'is-num' }, String(item.seq).padStart(2, '0')),
                       h('td', null, item.title),
+                      h('td', { className: 'is-source' },
+                        h('div', {
+                          className: 'epcp-sourceCell',
+                          title: (item.sources || []).map((source) => source.label).join('\n') || item.sourceLabel || '来源待核对'
+                        },
+                          h('span', null, (item.sources && item.sources[0] && item.sources[0].label) || item.sourceLabel || '来源待核对'),
+                          item.sources && item.sources.length > 1
+                            ? h('span', { className: 'epcp-sourceMore' }, '等 ' + item.sources.length + ' 个来源')
+                            : null
+                        )
+                      ),
                       h('td', null, h('div', { style: { whiteSpace: 'pre-wrap' } }, item.content)),
                       h('td', null, item.edited ? h(Badge, { tone: 'brand' }, '已编辑') : h(Badge, null, '已生成')),
                       h('td', { className: 'is-ops' },
@@ -2803,7 +3788,7 @@ window.__ModuleLoader__.load({
                     ),
                     editing === item.id
                       ? h('tr', null,
-                        h('td', { colSpan: 5 },
+                        h('td', { colSpan: 6 },
                           h('div', { className: 'epcp-inlineEdit' },
                             h('label', { className: 'epcp-field' },
                               h('span', { className: 'epcp-fieldLabel' }, '任务名称'),
@@ -3241,8 +4226,8 @@ window.__ModuleLoader__.load({
       };
 
       return h(Modal, {
-        title: '忽略后续提醒',
-        description: '这个动作会抑制整个会话后续的待办生成。',
+        title: '忽略整个会话',
+        description: '只用于需要长期屏蔽整个联系人或群的高级场景；只忽略当前事项请直接点卡片上的「忽略」。',
         onClose: props.onClose,
         initialFocusRef: cancelRef,
         footer: [
@@ -3380,9 +4365,13 @@ window.__ModuleLoader__.load({
       const revoke = async (row) => {
         setState((prev) => Object.assign({}, prev, { revoking: row.id }));
         try {
-          await call('deleteSuppression', { id: row.id });
-          props.notify({ tone: 'success', text: '已撤销忽略规则，后续消息会重新进入待办' });
+          const result = await call('deleteSuppression', { id: row.id });
+          props.notify({
+            tone: 'success',
+            text: result && result.restoredTodoId ? '已撤销规则，对应事项已恢复待处理' : '已撤销忽略规则，后续消息会重新进入待办'
+          });
           await load();
+          if (props.onChanged) await props.onChanged();
           props.refreshStatus();
         } catch (error) {
           setState((prev) => Object.assign({}, prev, { revoking: '', error: errorText(error) }));
@@ -3391,7 +4380,7 @@ window.__ModuleLoader__.load({
 
       return h(Modal, {
         title: '忽略规则',
-        description: '这里列出所有生效中和已过期的抑制规则；撤销后对应会话会重新生成待办。',
+        description: '这里列出会话级抑制和单事项忽略；撤销后对应事项会恢复，会话级规则不再拦截新消息。',
         size: 'wide',
         onClose: props.onClose,
         footer: [h(Button, { key: 'close', onClick: props.onClose }, '关闭')]
@@ -3421,7 +4410,7 @@ window.__ModuleLoader__.load({
               h('tbody', null,
                 state.rows.map((row) => h('tr', { key: row.id },
                   h('td', null, SCOPE_LABEL[row.scope] || row.scope),
-                  h('td', { className: 'epcp-mono' }, row.scopeValue || row.keywords || '—'),
+                  h('td', row.scope === 'todo' ? null : { className: 'epcp-mono' }, row.targetLabel || row.scopeValue || row.keywords || '—'),
                   h('td', null, row.reason || '—'),
                   h('td', null, row.expiresAt ? fmtTime(row.expiresAt) : '永久'),
                   h('td', null, h(Badge, { tone: row.active ? 'warning' : 'neutral' }, row.active ? '生效中' : '已过期')),
@@ -3555,51 +4544,65 @@ window.__ModuleLoader__.load({
 
     function SendPreviewDialog(props) {
       const snapshot = props.dialog.snapshot;
-      const caseData = props.caseData;
-      const [state, setState] = useState({ sending: false, error: '' });
+      const wb = props.wb;
+      const [state, setState] = useState({ sending: false, error: '', code: '' });
       const backRef = useRef(null);
+      const over = snapshot.mode === 'legacy' || Number(snapshot.length) > Number(snapshot.limit);
 
-      const confirm = async () => {
-        setState({ sending: true, error: '' });
-        const result = await caseData.send(snapshot.draftId, snapshot.text);
+      const confirm = async (force) => {
+        setState({ sending: true, error: '', code: '' });
+        const result = await wb.send(force ? { forceLong: true, acceptStale: true } : {});
         if (result && result.ok) {
           props.onClose();
           return;
         }
         setState({
           sending: false,
-          error: (result && result.error) || '发送失败，请稍后重试'
+          error: (result && result.error) || '发送失败，请稍后重试',
+          code: (result && result.code) || ''
         });
       };
 
+      const retryable = state.code === 'TOO_LONG' || state.code === 'STALE_TODO' || state.code === 'STALE_DRAFT';
+
       return h(Modal, {
-        title: '发送前检查',
+        title: '发送前确认',
         description: '发送后会真实发出这条消息，请确认目标与最终全文。',
         onClose: state.sending ? () => {} : props.onClose,
         initialFocusRef: backRef,
         footer: [
           h(Button, { key: 'back', buttonRef: backRef, onClick: props.onClose, disabled: state.sending }, '返回编辑'),
-          h(Button, {
-            key: 'send',
-            variant: 'primary',
-            icon: 'send',
-            loading: state.sending,
-            busyText: '正在发送…',
-            onClick: confirm
-          }, '确认发送到「' + (snapshot.conversationTitle || '该会话') + '」')
+          retryable
+            ? h(Button, { key: 'force', variant: 'danger', loading: state.sending, busyText: '正在发送…', onClick: () => confirm(true) }, '仍然发送')
+            : h(Button, {
+              key: 'send',
+              variant: 'primary',
+              icon: 'send',
+              loading: state.sending,
+              busyText: '正在发送…',
+              onClick: () => confirm(false)
+            }, '确认发送到「' + (snapshot.conversationTitle || '该会话') + '」')
         ]
       },
         h(DescriptionList, {
           items: [
             { label: '目标会话', value: snapshot.conversationTitle || '未知会话' },
             { label: '消息渠道', value: 'EpointMsg / 本机客户端' },
-            { label: '发送身份', value: '当前登录账号（人工确认）' }
+            { label: '发送身份', value: '当前登录账号（人工确认）' },
+            { label: '正文字数', value: String(snapshot.length || 0) + ' / ' + String(snapshot.limit || 200) + ' 字' }
           ]
         }),
         h(InlineAlert, { tone: 'info' },
           '正文末尾自动包含「—— 本消息由 AI 助手代发」；如果正文里已经有这句，不会再重复添加。'
           + (snapshot.dirty ? ' 当前有未保存修改，发送前会先保存同一正文。' : '')
         ),
+        over
+          ? h(InlineAlert, { tone: 'warning', title: '正文超过默认上限' },
+            'IM 正文建议 80–160 字、硬上限 200 字；追问上限 80 字。超长会保留二次确认。')
+          : null,
+        snapshot.stale
+          ? h(InlineAlert, { tone: 'warning', title: '事项已有新消息' }, '草稿基于较早的上下文，发送前请重新核对。')
+          : null,
         snapshot.degraded
           ? h(InlineAlert, { tone: 'warning', title: '这条草稿是规则兜底生成' }, '请逐条核对最终正文与证据后再发送。')
           : null,
@@ -3611,7 +4614,7 @@ window.__ModuleLoader__.load({
             'aria-label': '最终发送全文'
           }, composePreview(snapshot.text))
         ),
-        state.error ? h(InlineAlert, { tone: 'error', title: '发送失败' }, state.error) : null
+        state.error ? h(InlineAlert, { tone: 'error', title: '发送未完成' }, state.error) : null
       );
     }
 
@@ -3639,19 +4642,24 @@ window.__ModuleLoader__.load({
       if (!dialog) return null;
       const close = props.onClose;
       if (dialog.type === 'dismiss') {
-        return h(DismissDialog, { dialog: dialog, work: props.work, onClose: close });
+        return h(DismissDialog, { dialog: dialog, work: props.wb, onClose: close });
       }
       if (dialog.type === 'export') {
         return h(ExportDialog, { dialog: dialog, work: props.work, onClose: close });
       }
       if (dialog.type === 'suppressions') {
-        return h(SuppressionsDialog, { notify: props.notify, refreshStatus: props.refreshStatus, onClose: close });
-      }
-      if (dialog.type === 'followup') {
-        return h(FollowupDialog, { dialog: dialog, caseData: props.caseData, config: props.config, notify: props.notify, onClose: close });
+        return h(SuppressionsDialog, {
+          notify: props.notify,
+          refreshStatus: props.refreshStatus,
+          onClose: close,
+          onChanged: async () => {
+            await props.wb.loadList(true);
+            await props.wb.refreshCounts();
+          }
+        });
       }
       if (dialog.type === 'sendPreview') {
-        return h(SendPreviewDialog, { dialog: dialog, caseData: props.caseData, onClose: close });
+        return h(SendPreviewDialog, { dialog: dialog, wb: props.wb, onClose: close });
       }
       if (dialog.type === 'leave') {
         return h(LeaveDialog, { onClose: close, onLeave: props.onLeave });
@@ -3731,65 +4739,52 @@ window.__ModuleLoader__.load({
     function WorkPage(props) {
       const app = props.app;
       const work = props.work;
-      const caseData = props.caseData;
-      const caseId = props.caseId;
+      const wb = props.wb;
       const workView = props.workView;
       const setWorkView = props.setWorkView;
-      const [visitedViews, setVisitedViews] = useState({ todos: true });
+      const [visitedViews, setVisitedViews] = useState({ items: true });
 
       useEffect(() => {
         setVisitedViews((prev) => (prev[workView] ? prev : Object.assign({}, prev, { [workView]: true })));
       }, [workView]);
 
-      const currentCase = caseId ? (app.cases || []).find((entry) => entry.id === caseId) : null;
-      const caseTitle = (caseData && caseData.item && caseData.item.title) || (currentCase && currentCase.title) || '办理中';
-      const caseCount = (app.cases || []).length;
+      const tabCount = (value) => {
+        if (value === 'attention') return wb.attention.length;
+        return Number((wb.counts || {})[value] || 0);
+      };
 
       return h('div', { className: 'epcp-content' },
         h('div', { className: 'epcp-workBar' },
-          caseId
-            ? h('div', { className: 'epcp-row', style: { flex: 1, minWidth: 0 } },
-              h(Button, { size: 'sm', icon: 'left', onClick: app.closeCase }, '返回办理队列'),
-              h('div', { className: 'epcp-workBarText' },
-                h('span', { className: 'epcp-workBarTitle' }, caseTitle),
-                h('span', { className: 'epcp-meta' }, '原消息与证据只读，草稿可编辑；发送必须人工确认')
-              )
-            )
-            : h('div', { className: 'epcp-row', style: { flex: 1, minWidth: 0 } },
-              h(Segmented, {
-                label: '工作视图',
-                value: workView,
-                options: [
-                  { value: 'todos', label: '待办', count: work.todos.length || 0 },
-                  { value: 'messages', label: '消息', count: work.cards.length || 0 },
-                  { value: 'cases', label: '办理', count: caseCount }
-                ],
-                onChange: setWorkView
-              }),
-              h('span', { className: 'epcp-grow' }),
-              h('span', { className: 'epcp-meta' },
-                workView === 'todos'
-                  ? '选中待办查看详情；双击或「开始办理」进入办理工作区'
-                  : workView === 'messages'
-                    ? '选中会话查看时间线；双击或「开始办理」进入办理工作区'
-                    : '选择一条办理记录，查看原文、证据与草稿'
-              )
-            )
+          h(Segmented, {
+            label: '工作视图',
+            value: workView,
+            options: [
+              { value: 'items', label: '事项', count: wb.counts.open || 0 },
+              { value: 'messages', label: '消息', count: (work.cards || []).length }
+            ],
+            onChange: setWorkView
+          }),
+          workView === 'items'
+            ? h(Segmented, {
+              label: '事项状态',
+              value: wb.tab,
+              options: WORK_TABS.map((entry) => ({ value: entry.value, label: entry.label, count: tabCount(entry.value) })),
+              onChange: wb.setTab
+            })
+            : null,
+          h('span', { className: 'epcp-grow' }),
+          h('span', { className: 'epcp-meta' }, workView === 'items'
+            ? (wb.tab === 'attention'
+              ? '免打扰群与普通群的弱信号只做摘要，不进主队列'
+              : '选中事项后在右侧办理；方向键切换，Enter 选中，Ctrl+S 保存')
+            : '选中会话查看时间线；需要办理时到「事项」里原位处理')
         ),
         h('div', { className: 'epcp-content' },
-          h('div', { className: 'epcp-contentPane', style: workView === 'todos' ? undefined : { display: 'none' } },
-            visitedViews.todos ? h(WorkTodos, { app: app, data: work, visible: workView === 'todos' }) : null
+          h('div', { className: 'epcp-contentPane', style: workView === 'items' ? undefined : { display: 'none' } },
+            visitedViews.items ? h(WorkItemBench, { app: app, wb: wb, visible: workView === 'items' }) : null
           ),
           h('div', { className: 'epcp-contentPane', style: workView === 'messages' ? undefined : { display: 'none' } },
             visitedViews.messages ? h(WorkMessages, { app: app, data: work, visible: workView === 'messages' }) : null
-          ),
-          h('div', { className: 'epcp-contentPane', style: workView === 'cases' ? undefined : { display: 'none' } },
-            visitedViews.cases
-              ? h('div', { className: 'epcp-split' },
-                h(CaseQueue, { app: app }),
-                h(CaseWorkspace, { app: app, data: caseData })
-              )
-              : null
           )
         )
       );
@@ -3805,20 +4800,15 @@ window.__ModuleLoader__.load({
       useThemeGuard(pageRef);
 
       const [nav, setNav] = useState('work');
-      const [workView, setWorkView] = useState('todos');
-      const [caseId, setCaseId] = useState('');
+      const [workView, setWorkView] = useState('items');
       const [status, setStatus] = useState(null);
       const [config, setConfig] = useState(null);
-      const [cases, setCases] = useState([]);
       const [dialog, setDialog] = useState(null);
       const [toast, setToast] = useState(null);
       const [syncing, setSyncing] = useState(false);
       const [visited, setVisited] = useState({ work: true });
 
-      const dirtyRef = useRef(new Set());
       const dialogRef = useLatestRef(dialog);
-      const caseIdRef = useLatestRef(caseId);
-      const sendPreviewRef = useRef(null);
 
       const notify = useCallback((next) => {
         setToast(Object.assign({ tone: 'info' }, next, { id: Date.now() + Math.random() }));
@@ -3833,15 +4823,6 @@ window.__ModuleLoader__.load({
         }
       }, []);
 
-      const refreshCases = useCallback(async () => {
-        try {
-          const list = await call('listCases');
-          setCases(Array.isArray(list) ? list : []);
-        } catch {
-          /* 办理队列加载失败不影响主流程，进入具体 Case 时还有一次 getCase */
-        }
-      }, []);
-
       // 可变的 app 上下文：子组件通过它调用面板动作；每次渲染刷新字段
       const appRef = useRef(null);
       if (!appRef.current) appRef.current = {};
@@ -3849,83 +4830,59 @@ window.__ModuleLoader__.load({
       app.projects = (config && config.projects) || [];
       app.config = config;
       app.status = status;
-      app.cases = cases;
-      app.caseId = caseId;
       app.widthClass = wClass;
       app.notify = notify;
       app.refreshStatus = refreshStatus;
-      app.refreshCases = refreshCases;
       app.openDialog = (next) => setDialog(next);
       app.closeDialog = () => setDialog(null);
-      app.setDirty = (key, value) => {
-        if (value) dirtyRef.current.add(key);
-        else dirtyRef.current.delete(key);
-      };
+      app.setDirty = () => {};
 
-      const work = useWorkData({
-        app: app,
-        activeView: nav === 'work' && workView !== 'cases' ? workView : null
-      });
+      const showItems = nav === 'work' && workView === 'items';
+      const work = useWorkData({ app: app, activeView: nav === 'work' && workView === 'messages' ? 'messages' : null });
+      const wb = useWorkbench({ app: app, active: showItems });
       app.dataRefreshKey = work.refreshKey;
       app.bumpRefresh = work.bumpRefresh;
-
-      const openCase = (id) => {
-        setCaseId(id);
-        setNav('work');
-        setWorkView('cases');
-        setVisited((prev) => (prev.work ? prev : Object.assign({}, prev, { work: true })));
-      };
-      app.openCase = openCase;
-      app.closeCase = () => setCaseId('');
       app.showConversation = (conversationId) => {
-        setCaseId('');
         setNav('work');
         setWorkView('messages');
         work.setSelectedConversationId(conversationId);
       };
 
-      const createCaseAndOpen = async (args) => {
-        try {
-          const item = await call('createCase', args);
-          if (!item) throw new Error('没有返回办理记录');
-          openCase(item.id);
-          await refreshCases();
-          work.bumpRefresh();
-          notify({ tone: 'success', text: '已创建办理记录，正在打开办理工作区' });
-          return item;
-        } catch (error) {
-          notify({ tone: 'error', text: '创建办理失败：' + errorText(error) });
-          return null;
-        }
-      };
-      app.startCaseFromTodo = (todo) => createCaseAndOpen({ todoId: todo.id });
-      app.startCaseFromConversation = (card) => createCaseAndOpen({ conversationId: card.conversationId });
-
-      const caseData = useCaseData({ app: app, caseId: caseId });
-
+      /** 发送前预览：一次人工确认，不再弹重复全文。 */
       app.openSendPreview = () => {
-        const snapshot = caseData.prepareSend();
-        if (!snapshot) {
-          notify({ tone: 'warning', text: '当前草稿已发送或没有可发送的内容；如需补发请先「重新生成」' });
+        const draft = wb.detail.draft;
+        if (!draft) {
+          notify({ tone: 'warning', text: '还没有草稿，先点「办理并生成回复」或「人工起草」' });
           return;
         }
-        setDialog({ type: 'sendPreview', snapshot: snapshot });
-      };
-      app.openFollowup = () => {
-        const data = caseData.prepareFollowup();
-        if (!data) return;
+        const text = String(wb.reply.text || '').trim();
+        if (!text) {
+          notify({ tone: 'warning', text: '正文还是空的，先写一句能直接发出去的话' });
+          return;
+        }
         setDialog({
-          type: 'followup',
-          conversationId: data.conversationId,
-          conversationTitle: data.conversationTitle,
-          question: data.question,
-          caseId: data.caseId
+          type: 'sendPreview',
+          snapshot: {
+            draftId: draft.id,
+            text: text,
+            conversationTitle: wb.detail.todo ? wb.detail.todo.conversationTitle : '',
+            dirty: wb.reply.dirty,
+            mode: draft.mode,
+            limit: wb.limit,
+            length: text.length,
+            stale: wb.reply.stale,
+            degraded: Boolean(draft.aiMeta && draft.aiMeta.degraded)
+          }
         });
       };
-      sendPreviewRef.current = app.openSendPreview;
+
+      const dirtyCheck = () => Boolean(wb.reply.dirty);
+      const dirtyCheckRef = useLatestRef(dirtyCheck);
+      const showItemsRef = useLatestRef(showItems);
+      const openPreviewRef = useLatestRef(app.openSendPreview);
 
       const requestClose = useCallback(() => {
-        if (dirtyRef.current.size) setDialog({ type: 'leave' });
+        if (dirtyCheckRef.current()) setDialog({ type: 'leave' });
         else closePanel();
       }, []);
 
@@ -3941,6 +4898,7 @@ window.__ModuleLoader__.load({
           });
           await refreshStatus();
           work.bumpRefresh();
+          if (showItems) await wb.loadList(true);
         } catch (error) {
           notify({ tone: 'error', text: '同步失败：' + errorText(error) });
         } finally {
@@ -3958,13 +4916,12 @@ window.__ModuleLoader__.load({
             if (alive) notify({ tone: 'error', text: '配置加载失败：' + errorText(error) });
           });
         refreshStatus();
-        refreshCases();
         const timer = setInterval(refreshStatus, 20000);
         return () => {
           alive = false;
           clearInterval(timer);
         };
-      }, [refreshStatus, refreshCases, notify]);
+      }, [refreshStatus, notify]);
 
       useEffect(() => {
         setVisited((prev) => (prev[nav] ? prev : Object.assign({}, prev, { [nav]: true })));
@@ -3976,12 +4933,12 @@ window.__ModuleLoader__.load({
         return () => clearTimeout(timer);
       }, [toast]);
 
-      // Esc 只关最上层浮层；面板级快捷键不覆盖输入框
+      // Esc 只关最上层浮层；Ctrl/Cmd+Enter 打开发送预览（目标与全文仍会显示）
       useEffect(() => {
         const onKey = (event) => {
           if (event.key === 'Escape') {
             if (dialogRef.current) return;
-            if (dirtyRef.current.size) {
+            if (dirtyCheckRef.current()) {
               setDialog({ type: 'leave' });
               return;
             }
@@ -3989,9 +4946,9 @@ window.__ModuleLoader__.load({
             return;
           }
           if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-            if (dialogRef.current || !caseIdRef.current) return;
+            if (dialogRef.current || !showItemsRef.current()) return;
             event.preventDefault();
-            if (sendPreviewRef.current) sendPreviewRef.current();
+            if (openPreviewRef.current) openPreviewRef.current();
           }
         };
         document.addEventListener('keydown', onKey);
@@ -4001,7 +4958,7 @@ window.__ModuleLoader__.load({
       // 页面刷新/关闭时提示未保存内容
       useEffect(() => {
         const beforeUnload = (event) => {
-          if (!dirtyRef.current.size) return;
+          if (!dirtyCheckRef.current()) return;
           event.preventDefault();
           event.returnValue = '';
           return '';
@@ -4015,9 +4972,9 @@ window.__ModuleLoader__.load({
         closePanel();
       };
 
-      const todoBadge = (work.todoFilter.status === 'open' && work.todosAll.length) || 0;
+      const todoBadge = Number((wb.counts || {}).open || 0);
       const moduleTitles = {
-        work: caseId || workView === 'cases' ? '办理工作台 · 原消息 / 证据 / 草稿' : workView === 'todos' ? '工作 · 待办队列' : '工作 · 消息',
+        work: workView === 'items' ? '工作 · 事项办理' : '工作 · 消息',
         report: '任务清单 · 工时材料',
         audit: '审计 · 操作留痕',
         settings: '设置 · 配置与诊断'
@@ -4046,8 +5003,7 @@ window.__ModuleLoader__.load({
                   ? h(WorkPage, {
                     app: app,
                     work: work,
-                    caseData: caseData,
-                    caseId: caseId,
+                    wb: wb,
                     workView: workView,
                     setWorkView: setWorkView
                   })
@@ -4068,7 +5024,7 @@ window.__ModuleLoader__.load({
         h(DialogHost, {
           dialog: dialog,
           work: work,
-          caseData: caseData,
+          wb: wb,
           config: config,
           notify: notify,
           refreshStatus: refreshStatus,

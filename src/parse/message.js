@@ -117,6 +117,39 @@ export function renderContent(messageType, content) {
   }
 }
 
+/**
+ * 从原始消息里读结构化 @ 信息。
+ *
+ * 融云的服务端消息会在 content 上带 mentionedInfo（type=1 表示 @所有人），
+ * 部分版本把 @ 名单放在消息根节点或 mentionedInfo.userIdList 里；
+ * 显示名匹配只能作为兜底，不能当唯一依据。
+ */
+export function mentionedOf(raw, content) {
+  const sources = [content, raw, raw && raw.mentionInfo, raw && raw.mentioned];
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') continue;
+    const info = source.mentionedInfo || source.mentionInfo || source;
+    if (!info || typeof info !== 'object') continue;
+    const rawList = info.userIdList || info.userIds || info.userId || info.users || [];
+    const list = (Array.isArray(rawList) ? rawList : [rawList])
+      .map((item) => (typeof item === 'string' ? item : item && (item.id || item.userId || item.user_id)))
+      .filter(Boolean)
+      .map((item) => String(item));
+    const all = Number(info.type) === 1 || info.all === true || info.allMembers === true;
+    if (list.length || all) return { userIds: list, all };
+  }
+  return { userIds: [], all: false };
+}
+
+/** 引用消息里被引用的人（判断「回复的是不是我」）。 */
+export function referUserOf(content) {
+  if (!content || typeof content !== 'object') return '';
+  const user = content.referUser || content.referencedUser || content.refer;
+  if (!user) return '';
+  if (typeof user === 'string') return user;
+  return String(user.id || user.userId || user.user_id || '');
+}
+
 /** 会话 id 规则：'<type>_<targetId>'。 */
 export function conversationIdOf(conversationType, targetId) {
   return `${Number(conversationType) || 1}_${str(targetId)}`;
@@ -138,6 +171,7 @@ export function normalizeMessage(raw, fallbackConv = {}) {
   const text = renderContent(messageType, content);
   const direction = Number(pick(raw, 'messageDirection', 'direction') ?? 0) || 0;
   const sentTime = Number(pick(raw, 'sentTime', 'timestamp') || 0);
+  const mentioned = mentionedOf(raw, content);
   return {
     uid,
     messageId: Number(pick(raw, 'messageId') || 0),
@@ -150,6 +184,8 @@ export function normalizeMessage(raw, fallbackConv = {}) {
     text,
     sentTime,
     sentTimeReadable: str(pick(raw, 'sentTimeReadable')),
+    mentioned,
+    referUserId: referUserOf(content),
     raw
   };
 }

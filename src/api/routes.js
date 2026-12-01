@@ -15,6 +15,7 @@ export function createApi(deps) {
     syncer,
     digest,
     todo,
+    items,
     report,
     caseRunner,
     sender,
@@ -34,6 +35,9 @@ export function createApi(deps) {
         lastSyncAt: syncer.lastSyncAt,
         myUserId: syncer.myUserId(),
         llm: { available: llm.available() },
+        queue: items ? items.queueStats() : { queued: 0, ready: 0, failed: 0 },
+        counts: todo.counts(),
+        scheduling: { running: Boolean(todo.running) },
         paths: { dataDir: dataDir(), db: store.path }
       };
     },
@@ -82,6 +86,7 @@ export function createApi(deps) {
       return report.export(String(args.reportId || ''), String(args.format || 'excel'), dataDir());
     },
 
+    /** 扫描 = 消费未分析队列（不再重扫全部历史）。 */
     async scanTodos(args) {
       return todo.scan({ force: Boolean(args && args.force) });
     },
@@ -90,12 +95,50 @@ export function createApi(deps) {
       return todo.list(args || {});
     },
 
-    async dismissTodo(args) {
-      return todo.dismiss(String(args.todoId || ''), args || {});
+    async todoCounts() {
+      return todo.counts();
+    },
+
+    /** 事项详情：按时间排序的关键消息、事件与当前草稿。 */
+    async openTodo(args) {
+      const detail = todo.open(String(args.todoId || ''));
+      if (!detail) throw new Error('事项不存在');
+      return detail;
+    },
+
+    /** 在原事项上生成回复/追问，不需要前端切到 Case 页。 */
+    async analyzeTodo(args) {
+      return caseRunner.analyzeTodo(String(args.todoId || ''), {
+        mode: args && args.mode === 'followup' ? 'followup' : 'answer'
+      });
+    },
+
+    async snoozeTodo(args) {
+      return todo.snooze(String(args.todoId || ''), { minutes: Number((args && args.minutes) || 60) });
+    },
+
+    async completeTodo(args) {
+      return todo.complete(String(args.todoId || ''));
     },
 
     async restoreTodo(args) {
       return todo.restore(String(args.todoId || ''));
+    },
+
+    async splitTodo(args) {
+      return todo.split(String(args.todoId || ''), {
+        messageUid: String((args && args.messageUid) || ''),
+        title: args && args.title ? String(args.title) : undefined
+      });
+    },
+
+    async dismissTodo(args) {
+      return todo.dismiss(String(args.todoId || ''), args || {});
+    },
+
+    /** 关注摘要：免打扰群/普通群的弱信号，不进主队列但不丢消息。 */
+    async attention(args) {
+      return todo.attention(args || {});
     },
 
     async listSuppressions() {
@@ -127,11 +170,26 @@ export function createApi(deps) {
     },
 
     async updateDraft(args) {
-      return caseRunner.updateDraft(String(args.draftId || ''), String(args.content || ''));
+      const text = args && (args.replyText !== undefined ? args.replyText : args.content);
+      return caseRunner.updateDraft(String(args.draftId || ''), String(text === undefined ? '' : text));
+    },
+
+    /** 人工起草：不经过 AI，也能直接在右侧写回复。 */
+    async manualDraft(args) {
+      const item = args && args.todoId
+        ? caseRunner.createFromTodo(String(args.todoId))
+        : caseRunner.get(String(args.caseId || ''));
+      if (!item) throw new Error('事项不存在');
+      return caseRunner.manualDraft(item.id, String((args && args.replyText) || ''));
     },
 
     async sendDraft(args) {
-      return sender.sendDraft(String(args.draftId || ''), { confirm: Boolean(args.confirm) });
+      return sender.sendDraft(String(args.draftId || ''), {
+        confirm: Boolean(args.confirm),
+        basedOnVersion: args && args.basedOnVersion !== undefined ? Number(args.basedOnVersion) : undefined,
+        acceptStale: Boolean(args && args.acceptStale),
+        forceLong: Boolean(args && args.forceLong)
+      });
     },
 
     async autoFollowup(args) {
@@ -145,6 +203,13 @@ export function createApi(deps) {
     async getSettings() {
       return {
         config: publicConfig(config),
+        thresholds: {
+          historyWeakHours: Number(config.historyWeakHours) || 24,
+          historyDirectHours: Number(config.historyDirectHours) || 72,
+          idleExpireDays: Number(config.idleExpireDays) || 7,
+          privateUnreadDelayMin: Number(config.privateUnreadDelayMin) || 15,
+          privateReplyDelayMin: Number(config.privateReplyDelayMin) || 30
+        },
         // 面板只需要项目名称与匹配规则，本机绝对路径不外泄
         projects: (config.projects || []).map((project) => ({
           id: project.id,
@@ -179,6 +244,32 @@ export function createApi(deps) {
         Date.now()
       );
       return { ok: true, words };
+    },
+
+    /** 三项时效阈值可调，其余不暴露成配置项。 */
+    async updateThresholds(args) {
+      const next = {
+        historyWeakHours: clamp(Number(args && args.historyWeakHours), 1, 168, 24),
+        historyDirectHours: clamp(Number(args && args.historyDirectHours), 1, 336, 72),
+        idleExpireDays: clamp(Number(args && args.idleExpireDays), 1, 60, 7)
+      };
+      Object.assign(config, next);
+      store.run(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        'thresholds',
+        JSON.stringify(next)
+      );
+      store.run(
+        'INSERT INTO audit (id, action, target, payload, result, operator, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        'settings.thresholds',
+        'config',
+        JSON.stringify(next),
+        'ok',
+        'user',
+        Date.now()
+      );
+      return next;
     },
 
     async patchStatus() {
@@ -240,6 +331,11 @@ export function createApi(deps) {
       return { ok: false, error: message };
     }
   };
+}
+
+function clamp(value, min, max, fallback) {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(value)));
 }
 
 /** 暴露给面板的配置（不含任何密钥或本机敏感路径细节）。 */

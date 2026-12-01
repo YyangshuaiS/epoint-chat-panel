@@ -22,6 +22,14 @@ node scripts/patch-mcp/revert.js          # 回滚
 
 # 数据库
 #   ~/.dsh/epoint-chat-panel/panel.db（SQLite，node:sqlite，无需原生模块）
+
+# 自检（临时库 + mock 模型/客户端，不碰真实数据）
+node scripts/selftest-items.mjs   # 聚合 / 免打扰矩阵 / 时效 / 状态机
+node scripts/selftest-flow.mjs    # API 全链路 / 版本保护 / 发送语义
+
+# 旧待办保守合并（先预览，确认后再 --apply；默认不写库）
+node scripts/migrate-items.mjs
+node scripts/migrate-items.mjs --apply
 ```
 
 ## 关键约束（踩过的坑）
@@ -34,9 +42,14 @@ node scripts/patch-mcp/revert.js          # 回滚
 6. **改 asar 的补丁**：客户端运行时 `rename/unlink` 会 EBUSY（共享读锁），`apply.js` 已内置「原子 rename → 原地覆写」兜底；写回前会做结构校验（文件数/区间/完整性/标记）。
 7. **改 client.js 时的换行**：文件是 CRLF，脚本里按 `\n` 写的锚点必须先规范化，否则全部匹配失败。
 8. **不要用 `String.replace` 配模糊锚点**改大文件：`return {` 这类片段会命中错误位置把代码截断。用长锚点或按函数边界切。
-9. **面板信息架构（2026-11-30 重设计）**：一级导航只有「工作 / 任务清单 / 审计 / 设置」；「待办 / 消息 / 办理」是工作内的三个视图，Case 不再占一级页签。所有 UI 组件都在 `client.js`，状态由 `useWorkData`（待办与消息筛选、摘要、导出）和 `useCaseData`（Case 草稿、保存、发送回执）集中持有，页面切走不卸载以保留状态。实施与验收记录见 `docs/plans/2026-11-30-ui-ux-redesign-实施记录.md`。
+9. **面板信息架构（2026-12-01 重设计）**：一级导航只有「工作 / 任务清单 / 审计 / 设置」；工作内只有「事项 / 消息」两个视图，事项视图是「左侧队列 + 右侧原位办理」两层，状态页签为待处理/等待/稍后/关注。所有 UI 组件都在 `client.js`，状态由 `useWorkbench`（事项队列、详情、草稿、发送回执）和 `useWorkData`（消息筛选、摘要、导出）集中持有，页面切走不卸载以保留状态。实施记录见 `docs/plans/2026-12-01-todo-workbench-redesign-实施记录.md`。
 10. **壁纸模式下品牌色可能等于白色**：`--dsw-alias-brand-primary` 在壁纸/自定义主题下会被主题覆盖成接近底色的颜色，实心品牌主按钮会变成「白底白字」。`client.js` 的 `useThemeGuard` 会实测底色透明度与「品牌色 vs 白字」对比度，不足时给根节点加 `epcp-brand-low`，主按钮改成描边款并同步徽标/选中态配色；改按钮配色时不要绕过这个守卫。
-11. **左侧栏入口用 `sidebar.panellist`**：全局面板行注册 `{ name:'sidebar.panellist', id, order, label }` + 图标组件，行按钮、标签、选中态与固定/取消固定由外壳托管；`sidebar.panellist.actions` 只是「更多」菜单的内容槽，注册进去的入口永远进不了左侧栏列表。
+11. **事项引擎管生成，TodoEngine 只管查询与状态机**：新消息先登记 `message_analysis(pending)`，规则定责后只有需要入队的才问模型；每条消息只有一次自动分析终态，重复扫描不会重复建卡。改生成逻辑改 `src/engine/item-engine.js`，不要再往 `todo.js` 里加扫描。
+12. **数据库 v3 迁移会先备份**：首次启动自动把旧库复制到 `<数据目录>/backup/panel-v<旧版本>-*.db`（保留 6 份），备份失败直接中止升级。改 schema 必须追加 MIGRATIONS 版本，不要改历史版本的 `version`。
+13. **工作页只有两层**：左侧事项队列 + 右侧原位办理，没有 Case 页签。`Session` 的 `WorkPage` 只渲染「事项 / 消息」两个视图，办理、草稿、发送都在 `ItemDetail` 内完成。旧组件（`useCaseData`/`CaseWorkspace` 等）仍在文件里但不再挂载。
+14. **发送必须带版本**：`sendDraft` 依次校验目标会话、`basedOnVersion`（`STALE_DRAFT`）、事项版本（`STALE_TODO`）、正文长度（`TOO_LONG`，legacy 也拦截），幂等键是草稿 id + 草稿版本。不要绕过这些校验直接调 `deliver`。
+15. **左侧栏入口用 `sidebar.panellist`**：全局面板行注册 `{ name:'sidebar.panellist', id, order, label }` + 图标组件，行按钮、标签、选中态与固定/取消固定由外壳托管；`sidebar.panellist.actions` 只是「更多」菜单的内容槽，注册进去的入口永远进不了左侧栏列表。
+16. **分类、快捷忽略与任务来源（2026-12-01 补充）**：事项分类只按 `conversations.conversation_type`（1 私聊 / 3 群组），不要再用 responsibility 推导「私聊待回」；列表快捷忽略固定 `scope='todo'`，只关闭当前卡、不抑制会话，撤销会清理该规则；「忽略整个会话」必须走原确认弹窗。任务清单来源由模型返回的 `sourceMessageUids` 经后端白名单校验后反查会话，禁止把当天全部消息挂到每条任务；旧报告没有可靠来源时显示「来源待核对（旧版清单）」。
 
 ## 目录
 
@@ -46,17 +59,24 @@ client.js       面板 UI：main 整页 + 左侧栏全局面板行入口
 src/bridge/     MCP 客户端、令牌解密（内存中，不落盘）
 src/store/      SQLite 迁移与连接
 src/sync/       增量/续拉同步 + 姓名补全
-src/engine/     消息整理、待办、任务清单、LLM 封装
-src/case/       办理工作台、代码检索
+src/engine/     消息整理、事项引擎(item-engine)、待办查询、任务清单、规则、LLM 封装
+src/case/       办理工作台（短回复草稿）、代码检索
 src/send/       发送、模板、限流、审计
 src/api/        面板 op 分发
 scripts/patch-mcp/  客户端 asar 补丁工具
+scripts/selftest-*.mjs  自检夹具（临时库 + mock）
+scripts/migrate-items.mjs  旧待办保守合并（预览 / --apply）
 ```
 
 ## 数据流
 
 ```
-EpointMsg MCP(9527) → syncer → SQLite → digest/todo/report/case engines → HTTP API → 面板
+EpointMsg MCP(9527) → syncer → SQLite(messages) → ItemEngine(增量队列+责任分级)
+                                                        ↓ 事务写
+                                   todos / todo_messages / todo_events / message_analysis
+                                                        ↓
+                                    digest / todo查询 / report / CaseRunner(短回复)
+                                                        ↓ HTTP API → 面板（队列 + 原位办理）
                                               ↓
-                                     ctx.llm（待办精炼/任务清单/草稿，会把消息原文发给模型）
+                                ctx.llm（事项决策/任务清单/草稿，会把相关消息原文发给模型）
 ```

@@ -16,7 +16,9 @@ const REPORT_SYSTEM = `你是开发者的工时填报助手。给你某一天我
 - 只使用我实际发出或参与的内容，不推测、不编造项目编号、人名、报错
 - 按重要程度排序，第一条是当天主线
 - 如果当天消息很少，可以少于目标条数，不要凑数
-输出 JSON 数组，每项字段：title、content。
+- 每条任务必须给出来源消息 sourceMessageUids，只能选择输入 myMessages 中真实存在的 uid，不得编造
+输出 JSON 数组，每项字段：title、content、sourceMessageUids。
+sourceMessageUids 是字符串数组；任务合并了多个会话时，把对应会话的真实 uid 都列出。
 不要输出 JSON 以外的任何内容。`;
 
 export class ReportEngine {
@@ -44,7 +46,7 @@ export class ReportEngine {
     for (const day of days) {
       const items = await this.generateDay(day, targetPerDay);
       items.forEach((item, index) => {
-        allItems.push({ day, seq: index + 1, title: item.title, content: item.content });
+        allItems.push({ day, seq: index + 1, title: item.title, content: item.content, sources: item.sources || [] });
       });
     }
 
@@ -69,7 +71,7 @@ export class ReportEngine {
           item.seq,
           item.title,
           item.content,
-          JSON.stringify(item.sources || [])
+          JSON.stringify({ v: 1, uids: item.sources || [] })
         );
       }
     });
@@ -94,7 +96,7 @@ export class ReportEngine {
           index + 1,
           item.title,
           item.content,
-          JSON.stringify(item.sources || [])
+          JSON.stringify({ v: 1, uids: item.sources || [] })
         );
       });
     });
@@ -108,7 +110,8 @@ export class ReportEngine {
     const myUserId = this.myUserId();
     const rows = this.store.all(
       `SELECT m.message_uid AS uid, m.conversation_id AS convId, m.content_text AS text, m.sent_time AS sentTime,
-              m.direction AS direction, m.sender_name AS senderName, c.title AS convTitle
+              m.direction AS direction, m.sender_name AS senderName, c.title AS convTitle,
+              c.conversation_type AS convType
        FROM messages m LEFT JOIN conversations c ON c.id = m.conversation_id
        WHERE m.sent_time >= ? AND m.sent_time < ? AND m.direction = 1
        ORDER BY m.sent_time ASC LIMIT 400`,
@@ -136,6 +139,9 @@ export class ReportEngine {
       date: day,
       conversationCount: conversationIds.length,
       myMessages: rows.map((row) => ({
+        uid: row.uid,
+        convId: row.convId,
+        convType: Number(row.convType || 1),
         conv: row.convTitle || '',
         text: String(row.text || '').slice(0, 240)
       })),
@@ -155,17 +161,29 @@ export class ReportEngine {
       items = fallbackItems(rows, perDay);
     }
 
+    const validUids = new Set(rows.map((row) => String(row.uid || '')).filter(Boolean));
+    const singleConversationSources = conversationIds.length === 1
+      ? normalizeSourceUids(rows.map((row) => row.uid), validUids)
+      : [];
     const cleaned = items
-      .map((item) => ({
-        title: String(item.title || '').slice(0, 40),
-        content: String(item.content || '').slice(0, 400)
-      }))
+      .map((item) => {
+        const explicit = normalizeSourceUids(item.sourceMessageUids, validUids);
+        const sources = explicit.length
+          ? explicit
+          : singleConversationSources.length
+            ? singleConversationSources
+            : inferSourceUids(item, rows, validUids);
+        return {
+          title: String(item.title || '').slice(0, 40),
+          content: String(item.content || '').slice(0, 400),
+          sources
+        };
+      })
       .filter((item) => item.title && item.content);
 
-    // 溯源：把当天参与的消息 uid 挂到每条任务上，便于审计回溯
-    const sources = rows.map((row) => row.uid).filter(Boolean).slice(0, 100);
+    // 每条任务只关联自己的真实来源；多会话且模型未给出有效 UID 时宁可待核对，也不整天乱挂。
     const finalItems = cleaned.length ? mergeToRange(cleaned, perDay) : fallbackItems(rows, perDay);
-    return finalItems.map((item) => ({ ...item, sources }));
+    return finalItems.map((item) => ({ ...item, sources: normalizeSourceUids(item.sources, validUids) }));
   }
 
   nextVersion(fromDate, toDate) {
@@ -188,7 +206,8 @@ export class ReportEngine {
   get(reportId) {
     const report = this.store.get('SELECT * FROM task_reports WHERE id = ?', reportId);
     if (!report) return null;
-    const items = this.store.all('SELECT * FROM task_items WHERE report_id = ? ORDER BY day ASC, seq ASC', reportId);
+    const rows = this.store.all('SELECT * FROM task_items WHERE report_id = ? ORDER BY day ASC, seq ASC', reportId);
+    const items = this.decorateSources(rows);
     return {
       id: report.id,
       fromDate: report.from_date,
@@ -197,17 +216,55 @@ export class ReportEngine {
       status: report.status,
       version: report.version,
       createdAt: report.created_at,
-      items: items.map((row) => ({
+      items,
+      days: groupByDay(items)
+    };
+  }
+
+  /** 从持久化的真实消息 UID 反查联系人/群名；旧报告也能复用同一展示逻辑。 */
+  decorateSources(rows) {
+    return rows.map((row) => {
+      const stored = safeJson(row.source_msg_uids);
+      // 旧版数组把当天全部消息挂给每条任务，不能当作真实来源；v1 对象才是逐任务绑定。
+      const trusted = Boolean(stored && !Array.isArray(stored) && Number(stored.v) >= 1);
+      const sourceMessageUids = trusted ? normalizeSourceUids(stored.uids || []) : [];
+      let sources = [];
+      if (sourceMessageUids.length) {
+        const placeholders = sourceMessageUids.map(() => '?').join(',');
+        const found = this.store.all(
+          `SELECT m.conversation_id AS conversationId, c.conversation_type AS conversationType,
+                  c.title AS title, MIN(m.sent_time) AS firstSentTime
+           FROM messages m LEFT JOIN conversations c ON c.id = m.conversation_id
+           WHERE m.message_uid IN (${placeholders})
+           GROUP BY m.conversation_id, c.conversation_type, c.title
+           ORDER BY firstSentTime ASC`,
+          ...sourceMessageUids
+        );
+        sources = found.filter((item) => item.conversationId).map((item) => {
+          const conversationType = Number(item.conversationType || 1) === 3 ? 3 : 1;
+          const title = String(item.title || '未知会话');
+          return {
+            conversationId: item.conversationId,
+            conversationType,
+            title,
+            label: (conversationType === 3 ? '群组 · ' : '私聊 · ') + title
+          };
+        });
+      }
+      return {
         id: row.id,
         day: row.day,
         seq: row.seq,
         title: row.title,
         content: row.content,
         edited: Boolean(row.edited),
-        overtime: isWeekend(row.day)
-      })),
-      days: groupByDay(items)
-    };
+        overtime: isWeekend(row.day),
+        sources,
+        sourceLabel: sources.length
+          ? sources.map((item) => item.label).join('、')
+          : trusted ? '来源待核对' : '来源待核对（旧版清单）'
+      };
+    });
   }
 
   updateItem(itemId, patch) {
@@ -239,12 +296,12 @@ export class ReportEngine {
       return { path };
     }
     if (format === 'excel' || format === 'xlsx') {
-      const rows = [['序号', '任务名称', '工作内容', '日期']];
+      const rows = [['序号', '任务名称', '来源', '工作内容', '日期']];
       let index = 0;
       for (const day of Object.keys(report.days || {}).sort()) {
         for (const item of report.days[day]) {
           index += 1;
-          rows.push([index, item.title, item.content, item.day]);
+          rows.push([index, item.title, item.sourceLabel || '来源待核对', item.content, item.day]);
         }
       }
       const buffer = buildXlsx([{ name: '工时填报', rows }]);
@@ -253,11 +310,11 @@ export class ReportEngine {
       return { path };
     }
     if (format === 'csv') {
-      const lines = ['序号,任务名称,工作内容,日期'];
+      const lines = ['序号,任务名称,来源,工作内容,日期'];
       let index = 0;
       for (const item of items) {
         index += 1;
-        lines.push([index, item.title, item.content, item.day].map(csvCell).join(','));
+        lines.push([index, item.title, item.sourceLabel || '来源待核对', item.content, item.day].map(csvCell).join(','));
       }
       const path = `${base}.csv`;
       writeFileSync(path, `\uFEFF${lines.join('\r\n')}`, 'utf8');
@@ -268,7 +325,7 @@ export class ReportEngine {
     for (const day of Object.keys(report.days || {}).sort()) {
       lines.push(`## ${day}`);
       for (const item of report.days[day]) {
-        lines.push(`${item.seq}. **${item.title}** — ${item.content}`);
+        lines.push(`${item.seq}. **${item.title}** — ${item.content}\n   来源：${item.sourceLabel || '来源待核对'}`);
       }
       lines.push('');
     }
@@ -281,6 +338,31 @@ export class ReportEngine {
     const row = this.store.get("SELECT value FROM settings WHERE key = 'myUserId'");
     return row ? row.value : '';
   }
+}
+
+/** 只接受字符串 UID；可选 validSet 用来拒绝模型编造的 ID。 */
+function normalizeSourceUids(values, validSet) {
+  const result = [];
+  const seen = new Set();
+  for (const value of Array.isArray(values) ? values : []) {
+    const uid = String(value || '');
+    if (!uid || seen.has(uid) || (validSet && !validSet.has(uid))) continue;
+    seen.add(uid);
+    result.push(uid);
+    if (result.length >= 100) break;
+  }
+  return result;
+}
+
+/** 多会话时只在标题/正文明确提到会话名的情况下做确定性兜底。 */
+function inferSourceUids(item, rows, validSet) {
+  const text = `${String(item.title || '')} ${String(item.content || '')}`;
+  const matches = rows.filter((row) => row.convTitle && text.includes(String(row.convTitle)));
+  return normalizeSourceUids(matches.map((row) => row.uid), validSet);
+}
+
+function mergeSourceUids(items) {
+  return normalizeSourceUids(items.flatMap((item) => Array.isArray(item.sources) ? item.sources : []));
 }
 
 function csvCell(value) {
@@ -297,19 +379,11 @@ function safeJson(text) {
   }
 }
 
-function groupByDay(rows) {
+function groupByDay(items) {
   const result = {};
-  for (const row of rows) {
-    if (!result[row.day]) result[row.day] = [];
-    result[row.day].push({
-      id: row.id,
-      day: row.day,
-      seq: row.seq,
-      title: row.title,
-      content: row.content,
-      edited: Boolean(row.edited),
-      overtime: isWeekend(row.day)
-    });
+  for (const item of items) {
+    if (!result[item.day]) result[item.day] = [];
+    result[item.day].push(item);
   }
   return result;
 }
@@ -327,7 +401,8 @@ function fallbackItems(rows, perDay) {
     const sample = list.map((row) => String(row.text || '').slice(0, 60)).filter(Boolean).slice(0, 3).join('；');
     items.push({
       title: `${conv.slice(0, 12)} 沟通处理`.slice(0, 20),
-      content: `在「${conv}」中处理 ${list.length} 条沟通：${sample}`.slice(0, 200)
+      content: `在「${conv}」中处理 ${list.length} 条沟通：${sample}`.slice(0, 200),
+      sources: list.map((row) => row.uid).filter(Boolean).slice(0, 100)
     });
     if (items.length >= perDay) break;
   }
@@ -343,7 +418,8 @@ function mergeToRange(items, perDay) {
     const rest = items.slice(max - 1);
     head.push({
       title: items[0].title,
-      content: rest.map((item) => item.title).join('；').slice(0, 200)
+      content: rest.map((item) => item.title).join('；').slice(0, 200),
+      sources: mergeSourceUids(rest)
     });
     return head;
   }
@@ -356,7 +432,8 @@ function mergeToRange(items, perDay) {
   if (rest.length) {
     keep.push({
       title: rest[0].title,
-      content: rest.map((item) => item.content).join(' ').slice(0, 300)
+      content: rest.map((item) => item.content).join(' ').slice(0, 300),
+      sources: mergeSourceUids(rest)
     });
   }
   return keep;

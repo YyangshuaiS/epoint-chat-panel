@@ -23,8 +23,14 @@ export class Sender {
     return ping;
   }
 
-  /** 人工发送草稿。 */
-  async sendDraft(draftId, { confirm = false } = {}) {
+  /**
+   * 人工发送草稿。
+   *
+   * 发送前必须同时校验：目标会话、草稿版本、事项版本、正文长度。
+   * 版本不一致时保留人工文本并返回 STALE，由用户核对后显式确认再发，
+   * 绝不静默覆盖或静默发送。
+   */
+  async sendDraft(draftId, { confirm = false, basedOnVersion, acceptStale = false, forceLong = false } = {}) {
     if (!confirm) throw new Error('发送需要人工确认');
     const draft = this.caseRunner.getDraft(draftId);
     if (!draft) throw new Error('草稿不存在');
@@ -35,13 +41,54 @@ export class Sender {
       : null;
     if (!conversation) throw new Error('未找到目标会话，无法发送');
 
-    const text = composeBody(draft.content, { markAi: true });
+    // 目标校验：事项与会话必须一致，避免把回复发错群
+    const todo = item && item.todoId ? this.store.get('SELECT * FROM todos WHERE id = ?', item.todoId) : null;
+    if (todo && todo.conversation_id && todo.conversation_id !== conversationId) {
+      return { ok: false, code: 'TARGET_MISMATCH', message: '事项与目标会话不一致，已阻止发送' };
+    }
+    // 前端版本校验：防止面板拿着旧文本发送
+    if (basedOnVersion !== undefined && basedOnVersion !== null && Number(basedOnVersion) !== Number(draft.version)) {
+      return {
+        ok: false,
+        code: 'STALE_DRAFT',
+        message: '草稿已在别处更新，请核对当前内容后再发送',
+        draftVersion: Number(draft.version)
+      };
+    }
+    // 事项版本校验：有新消息并入时草稿可能已基于旧上下文
+    if (!acceptStale && todo && Number(draft.basedOnVersion) > 0 && Number(draft.basedOnVersion) !== Number(todo.version)) {
+      return {
+        ok: false,
+        code: 'STALE_TODO',
+        message: '事项已有新消息，草稿可能基于旧上下文；请重新核对后确认发送',
+        todoVersion: Number(todo.version),
+        basedOnVersion: Number(draft.basedOnVersion)
+      };
+    }
+
+    const text = String(draft.replyText || draft.content || '');
+    const body = composeBody(text, { markAi: true });
+    const limit = draft.mode === 'followup' ? 80 : 200;
+    const length = text.trim().length;
+    const legacy = draft.mode === 'legacy';
+    if (!forceLong && (length > limit || legacy)) {
+      return {
+        ok: false,
+        code: 'TOO_LONG',
+        message: legacy
+          ? '这是旧版四段式草稿，建议重新生成短回复后再发送'
+          : `正文 ${length} 字，超过 ${limit} 字上限；请精简或显式选择"仍然发送"`,
+        length,
+        limit
+      };
+    }
+
     const result = await this.deliver({
       conversationType: conversation.conversation_type,
       targetId: conversation.target_id,
-      text,
+      text: body,
       kind: 'manual',
-      refId: draftId,
+      refId: `${draftId}:${draft.version}`,
       conversationId
     });
     if (result.ok) this.caseRunner.markDraftSent(draftId, result.messageUId || '');

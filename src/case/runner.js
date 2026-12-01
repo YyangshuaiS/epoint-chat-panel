@@ -1,33 +1,38 @@
 /**
- * 办理工作台（需求文档 5.3 / 6.6）。
+ * 办理工作台（重设计 2026-12-01 第 8 / 9 章）。
  *
- * 三层上下文装配：
- *   L1 配置层：项目注册表（路径、CLAUDE.md、可写模块）—— 只在 Host 内部用，不进提示词；
- *   L2 会话卡片：身份 + 项目卡片 + 硬规则 + 任务事实（≤400 字）；
- *   L3 按需工具：project_context / 代码检索 —— 由分析流程主动调用。
+ * 核心变化：
+ *   - 草稿分两层：replyText 是可直接发送的 IM 正文，internalSummary / evidence / missing
+ *     只给经办人看，默认不外发；
+ *   - 不再输出「问题判断 / 依据 / 建议处理 / 待确认项」四段式长文；
+ *   - 办理是动作不是页面：analyzeTodo 直接在当前事项上生成或复用 Case 与草稿。
  */
 import { randomUUID } from 'node:crypto';
-import { readClaudeSections, readClaudeSection, searchCode } from './code-search.js';
+import { readClaudeSections, searchCode } from './code-search.js';
 import { matchProject, writableModulesOf } from '../config.js';
 
-const DRAFT_SYSTEM = `你是新点公共资源交易系统的开发助手，正在处理一条来自即时通讯的问题。
-你必须遵守：
-1. 引用代码必须给出「文件:行号」，文件与行号必须来自给你的检索结果；检索结果里没有的内容不要写
-2. 找不到依据时明确写「未在项目中找到」，不得推测或编造类名、方法名、行号
-3. 项目层找不到就考虑省版层、产品层，三层都看
-4. 禁止建议反编译 jar/class
-5. 结论要具体到可执行的处理动作
+const DRAFT_SYSTEM = `你是新点公共资源交易系统的开发助手，正在准备一条发给同事的即时通讯回复。
+你要同时产出两样东西：给对方看的短回复，和给我自己看的内部诊断。
 
-输出四段，用 Markdown：
-## 问题判断
-一到两句，说明这是什么问题、影响范围。
-## 依据
-用列表给出代码位置与关键片段，每条格式「文件:行号 — 说明」。
-## 建议处理
-按步骤给出处理动作，最多 5 步。
-## 待确认项
-信息不足时列出需要对方补充的点；信息足够时写「无」。
-不要输出 JSON，不要输出四段以外的内容。`;
+硬规则：
+1. replyText 是最终会发到 IM 里的正文，必须像同事之间的正常说话，不能是分析报告。
+2. 普通答复 80–160 字，硬上限 200 字；信息不足时的追问 20–60 字，硬上限 80 字。
+3. 禁止出现「问题判断 / 依据 / 建议处理 / 待确认项」这类标题，禁止 Markdown 标题和列表符号。
+4. 禁止输出文件路径、行号、代码片段、检索过程、模型推理；这些只能放 internalSummary / evidence。
+5. 不编造结论：依据不足时先说初步判断，再给出一个最必要的验证动作；不确定就改成追问。
+6. 一次最多问 2 个关键缺失信息，不要复述对方已经说过的内容。
+7. 不要写"希望以上对你有帮助"这类客套尾巴。
+
+输出 JSON 对象，字段：
+- replyText: 字符串，可直接发送的 IM 正文
+- internalSummary: 字符串数组，最多 3 条内部结论（给经办人看）
+- missing: 字符串数组，最多 3 条仍需确认的信息
+- confidence: 0 到 1 的小数
+- followup: 布尔，true 表示当前更适合先追问而不是给结论
+不要输出 JSON 以外的任何内容。`;
+
+/** 硬上限：普通答复 200 字，追问 80 字（不含 AI 标注）。 */
+export const REPLY_LIMIT = { answer: 200, followup: 80, manual: 200 };
 
 export class CaseRunner {
   constructor({ store, config, llm, logger, syncer }) {
@@ -38,12 +43,18 @@ export class CaseRunner {
     this.syncer = syncer;
   }
 
-  /** 由待办创建 Case。 */
+  /** 由事项创建（或复用）Case，不改工作状态，只标分析状态。 */
   createFromTodo(todoId) {
     const todoRow = this.store.get('SELECT * FROM todos WHERE id = ?', todoId);
-    if (!todoRow) throw new Error('待办不存在');
+    if (!todoRow) throw new Error('事项不存在');
+    // 同一事项复用同一个 Case：办理是动作，不重复造壳
+    const existing = this.store.get('SELECT id FROM cases WHERE todo_id = ? ORDER BY created_at DESC LIMIT 1', todoId);
+    if (existing) {
+      this.setAnalysisStatus(todoId, 'ready');
+      return this.get(existing.id);
+    }
     const conversation = this.store.get('SELECT * FROM conversations WHERE id = ?', todoRow.conversation_id);
-    const messages = this.recentMessages(todoRow.conversation_id, 20);
+    const messages = this.todoMessages(todoId);
     const project = this.locateProject(`${todoRow.title} ${todoRow.summary} ${conversation ? conversation.title : ''}`);
     const id = randomUUID();
     const context = {
@@ -65,11 +76,11 @@ export class CaseRunner {
       JSON.stringify(context),
       Date.now()
     );
-    this.store.run("UPDATE todos SET status = 'in_progress', updated_at = ? WHERE id = ?", Date.now(), todoId);
+    this.setAnalysisStatus(todoId, 'queued');
     return this.get(id);
   }
 
-  /** 由会话直接创建 Case（消息整理页也能去办理）。 */
+  /** 由会话直接创建 Case（消息视图里也能办理）。 */
   createFromConversation({ conversationId, messageUid }) {
     const conversation = this.store.get('SELECT * FROM conversations WHERE id = ?', conversationId);
     if (!conversation) throw new Error('会话不存在');
@@ -109,59 +120,58 @@ export class CaseRunner {
       status: row.status,
       context: safeJson(row.context_json) || {},
       createdAt: row.created_at,
-      drafts: drafts.map((draft) => ({
-        id: draft.id,
-        kind: draft.kind,
-        content: draft.content,
-        aiMeta: safeJson(draft.ai_meta) || {},
-        status: draft.status,
-        sentUid: draft.sent_uid,
-        createdAt: draft.created_at
-      }))
+      drafts: drafts.map((draft) => this.draftOf(draft))
     };
   }
 
-  /** 分析并生成草稿。 */
-  async analyze(caseId) {
+  draftOf(row) {
+    return {
+      id: row.id,
+      caseId: row.case_id,
+      kind: row.kind,
+      mode: row.mode || 'answer',
+      replyText: row.reply_text || row.content || '',
+      content: row.content || '',
+      internalSummary: safeJson(row.internal_summary) || [],
+      evidence: safeJson(row.evidence_json) || [],
+      missing: safeJson(row.missing_json) || [],
+      aiMeta: safeJson(row.ai_meta) || {},
+      status: row.status,
+      version: Number(row.version || 1),
+      basedOnVersion: Number(row.based_on_version || 0),
+      sentUid: row.sent_uid,
+      createdAt: row.created_at
+    };
+  }
+
+  getDraft(draftId) {
+    const row = this.store.get('SELECT * FROM drafts WHERE id = ?', draftId);
+    return row ? this.draftOf(row) : null;
+  }
+
+  /** 事项上的便捷入口：不跳页，直接拿到 Case + 草稿。 */
+  analyzeTodo(todoId, { mode = 'answer' } = {}) {
+    const item = this.createFromTodo(todoId);
+    return this.analyze(item.id, { mode });
+  }
+
+  /** 分析并生成结构化草稿。 */
+  async analyze(caseId, { mode = 'answer' } = {}) {
     const item = this.get(caseId);
     if (!item) throw new Error('Case 不存在');
+    const todo = item.todoId ? this.store.get('SELECT * FROM todos WHERE id = ?', item.todoId) : null;
+    if (todo) this.setAnalysisStatus(todo.id, 'running', { version: Number(todo.version || 1) });
     const project = (this.config.projects || []).find((entry) => entry.id === item.projectId) || null;
-    const evidence = [];
-    const missing = [];
     const facts = this.extractFacts(item);
     const claudeSections = project && project.claudeMdPath ? readClaudeSections(project.claudeMdPath) : { exists: false, sections: [] };
-
-    // 检索关键词：类名、报错、菜单、表名，外加从消息里抽出的英文标识与中文短语
-    const roots = project ? layeredRoots(project) : [];
-    const limit = Number(this.config.codeSearchLimit) || 60;
-    const seen = new Set();
-    const collect = (pattern, perPattern) => {
-      if (!roots.length || !pattern) return;
-      const result = searchCode(roots, { pattern, limit: perPattern });
-      for (const hit of result.hits) {
-        const key = `${hit.file}:${hit.line}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        evidence.push(hit);
-      }
-    };
-    const keywords = (facts.keywords || []).slice(0, 5);
-    for (const keyword of keywords) {
-      if (evidence.length >= limit) break;
-      collect(keyword, Math.max(6, Math.ceil(limit / keywords.length)));
-    }
-    if (!evidence.length) {
-      // 兜底：用消息原文片段再试一次
-      collect(facts.rawText.replace(/\s+/g, ' ').slice(0, 40), 30);
-    }
-    if (!evidence.length) missing.push('代码检索没有命中，需要对方补充页面地址或报错原文');
-    if (!project) missing.push('未能判断所属项目，请确认是淮安、临沂还是无锡');
+    const { evidence, missing } = this.collectEvidence(item, project, facts);
 
     const card = buildSessionCard({ item, project, facts, claudeSections });
-    let content = '';
-    let meta = { evidence: evidence.length, project: item.projectId, missing };
+    let structured = null;
+    let degraded = false;
+    let error = '';
     try {
-      content = await this.llm.complete({
+      const raw = await this.llm.completeJson({
         system: DRAFT_SYSTEM,
         prompt: [
           card,
@@ -171,45 +181,60 @@ export class CaseRunner {
             ? claudeSections.sections.map((section) => `- ${section.title}：${section.summary}`).join('\n')
             : '（未找到项目 CLAUDE.md）',
           '',
-          '## 检索命中（只能引用这里的文件与行号）',
+          '## 检索命中（只能引用这里的文件与行号，且只写进 evidence）',
           evidence.length
-            ? evidence
-                .slice(0, 40)
-                .map((hit) => `${hit.relative}:${hit.line} — ${hit.text}`)
-                .join('\n')
+            ? evidence.slice(0, 40).map((hit) => `${hit.relative}:${hit.line} — ${hit.text}`).join('\n')
             : '（无命中）',
           '',
           '## 待补充线索',
-          missing.length ? missing.join('；') : '无'
+          missing.length ? missing.join('；') : '无',
+          '',
+          mode === 'followup' ? '本次要求：先追问缺失信息，replyText 控制在 60 字以内。' : '本次要求：给出可直接发送的答复。'
         ].join('\n'),
-        maxTokens: 5000
+        maxTokens: 3000
       });
-    } catch (error) {
-      this.logger.warn(`生成草稿失败：${error instanceof Error ? error.message : String(error)}`);
-      content = fallbackDraft(item, facts, evidence, missing, claudeSections);
-      meta = { ...meta, degraded: true, error: error instanceof Error ? error.message : String(error) };
+      structured = normalizeStructured(raw);
+    } catch (caught) {
+      degraded = true;
+      error = caught instanceof Error ? caught.message : String(caught);
+      this.logger.warn(`生成草稿失败：${error}`);
+      structured = fallbackStructured({ item, facts, evidence, missing, mode });
     }
 
+    const reply = clampReply(structured.replyText, mode);
     const draftId = randomUUID();
     this.store.run(
-      'INSERT INTO drafts (id, case_id, kind, content, ai_meta, status, sent_uid, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      `INSERT INTO drafts (id, case_id, kind, content, reply_text, internal_summary, evidence_json,
+         missing_json, based_on_version, version, mode, ai_meta, status, sent_uid, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'ready', '', ?)`,
       draftId,
       caseId,
-      'answer',
-      content,
-      JSON.stringify(meta),
-      'ready',
-      '',
+      mode === 'followup' ? 'followup' : 'answer',
+      reply,
+      reply,
+      JSON.stringify(structured.internalSummary.slice(0, 3)),
+      JSON.stringify(evidence.slice(0, 40)),
+      JSON.stringify(structured.missing.slice(0, 3)),
+      todo ? Number(todo.version || 1) : 0,
+      mode,
+      JSON.stringify({
+        evidence: evidence.length,
+        project: item.projectId,
+        degraded,
+        error,
+        confidence: structured.confidence
+      }),
       Date.now()
     );
     const context = { ...item.context, facts, evidence: evidence.slice(0, 60), claudeSections: claudeSections.sections, missing };
     this.store.run('UPDATE cases SET context_json = ?, status = ? WHERE id = ?', JSON.stringify(context), 'analyzed', caseId);
+    if (todo) this.setAnalysisStatus(todo.id, 'ready', { draftId });
     this.store.run(
       'INSERT INTO audit (id, action, target, payload, result, operator, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       randomUUID(),
       'case.analyze',
       caseId,
-      JSON.stringify({ evidence: evidence.length, project: item.projectId }),
+      JSON.stringify({ evidence: evidence.length, project: item.projectId, mode, degraded }),
       'ok',
       'user',
       Date.now()
@@ -217,51 +242,150 @@ export class CaseRunner {
     return { case: this.get(caseId), draft: this.getDraft(draftId), evidence, missing };
   }
 
-  getDraft(draftId) {
-    const row = this.store.get('SELECT * FROM drafts WHERE id = ?', draftId);
-    if (!row) return null;
-    return {
-      id: row.id,
-      caseId: row.case_id,
-      kind: row.kind,
-      content: row.content,
-      aiMeta: safeJson(row.ai_meta) || {},
-      status: row.status,
-      sentUid: row.sent_uid,
-      createdAt: row.created_at
+  collectEvidence(item, project, facts) {
+    const evidence = [];
+    const missing = [];
+    const roots = project ? layeredRoots(project) : [];
+    const limit = Number(this.config.codeSearchLimit) || 60;
+    const seen = new Set();
+    const collect = (pattern, perPattern) => {
+      if (!roots.length || !pattern) return;
+      let result;
+      try {
+        result = searchCode(roots, { pattern, limit: perPattern });
+      } catch {
+        return;
+      }
+      for (const hit of result.hits || []) {
+        const key = `${hit.file}:${hit.line}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        evidence.push(hit);
+      }
     };
+    const keywords = (facts.keywords || []).slice(0, 5);
+    for (const keyword of keywords) {
+      if (evidence.length >= limit) break;
+      collect(keyword, Math.max(6, Math.ceil(limit / Math.max(keywords.length, 1))));
+    }
+    if (!evidence.length) collect(String(facts.rawText || '').replace(/\s+/g, ' ').slice(0, 40), 30);
+    if (!evidence.length) missing.push('代码检索没有命中，需要页面地址或报错原文');
+    if (!project) missing.push('未能判断所属项目，请确认是淮安、临沂还是无锡');
+    return { evidence, missing };
   }
 
-  updateDraft(draftId, content) {
-    const row = this.store.get('SELECT * FROM drafts WHERE id = ?', draftId);
-    if (!row) throw new Error('草稿不存在');
-    this.store.run('UPDATE drafts SET content = ? WHERE id = ?', String(content), draftId);
+  /** 人工起草：不经过模型，直接给一个可编辑的起点。 */
+  manualDraft(caseId, text = '') {
+    const item = this.get(caseId);
+    if (!item) throw new Error('Case 不存在');
+    const todo = item.todoId ? this.store.get('SELECT * FROM todos WHERE id = ?', item.todoId) : null;
+    const draftId = randomUUID();
+    const reply = clampReply(String(text || ''), 'manual');
+    this.store.run(
+      `INSERT INTO drafts (id, case_id, kind, content, reply_text, internal_summary, evidence_json,
+         missing_json, based_on_version, version, mode, ai_meta, status, sent_uid, created_at)
+       VALUES (?, ?, 'answer', ?, ?, '[]', '[]', '[]', ?, 1, 'manual', '{}', 'ready', '', ?)`,
+      draftId,
+      caseId,
+      reply,
+      reply,
+      todo ? Number(todo.version || 1) : 0,
+      Date.now()
+    );
     return this.getDraft(draftId);
   }
 
+  /** 编辑草稿：每次保存递增 version，不覆盖正在编辑的其它版本。 */
+  updateDraft(draftId, content) {
+    const row = this.store.get('SELECT * FROM drafts WHERE id = ?', draftId);
+    if (!row) throw new Error('草稿不存在');
+    const text = String(content === undefined || content === null ? '' : content);
+    this.store.run(
+      'UPDATE drafts SET reply_text = ?, content = ?, version = ?, status = ? WHERE id = ?',
+      text,
+      text,
+      Number(row.version || 1) + 1,
+      'ready',
+      draftId
+    );
+    return this.getDraft(draftId);
+  }
+
+  /** 重新生成 = 新版本，不覆盖人工编辑。 */
+  appendDraft(caseId, structured, mode = 'answer') {
+    const item = this.get(caseId);
+    const todo = item && item.todoId ? this.store.get('SELECT * FROM todos WHERE id = ?', item.todoId) : null;
+    const draftId = randomUUID();
+    const reply = clampReply(structured.replyText || '', mode);
+    this.store.run(
+      `INSERT INTO drafts (id, case_id, kind, content, reply_text, internal_summary, evidence_json,
+         missing_json, based_on_version, version, mode, ai_meta, status, sent_uid, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'ready', '', ?)`,
+      draftId,
+      caseId,
+      mode === 'followup' ? 'followup' : 'answer',
+      reply,
+      reply,
+      JSON.stringify((structured.internalSummary || []).slice(0, 3)),
+      JSON.stringify((structured.evidence || []).slice(0, 40)),
+      JSON.stringify((structured.missing || []).slice(0, 3)),
+      todo ? Number(todo.version || 1) : 0,
+      mode,
+      JSON.stringify({ rewritten: true }),
+      Date.now()
+    );
+    return this.getDraft(draftId);
+  }
+
+  /** 发送成功后：草稿置为已发送，事项进入等待。 */
   markDraftSent(draftId, messageUid) {
     this.store.run("UPDATE drafts SET status = 'sent', sent_uid = ? WHERE id = ?", messageUid, draftId);
     const row = this.store.get('SELECT * FROM drafts WHERE id = ?', draftId);
-    if (row) {
-      const caseRow = this.store.get('SELECT * FROM cases WHERE id = ?', row.case_id);
-      this.store.run("UPDATE cases SET status = 'replied' WHERE id = ?", row.case_id);
-      // 状态机：待办从 in_progress 走到 replied，等对方补充后再转 follow_up
-      if (caseRow && caseRow.todo_id) {
+    if (!row) return null;
+    const caseRow = this.store.get('SELECT * FROM cases WHERE id = ?', row.case_id);
+    this.store.run("UPDATE cases SET status = 'replied' WHERE id = ?", row.case_id);
+    if (caseRow && caseRow.todo_id) {
+      const todo = this.store.get('SELECT * FROM todos WHERE id = ?', caseRow.todo_id);
+      if (todo && todo.status !== 'done') {
         this.store.run(
-          "UPDATE todos SET status = 'replied', updated_at = ? WHERE id = ? AND status IN ('new','in_progress','follow_up')",
+          `UPDATE todos SET status = 'waiting', needs_action_since = 0, analysis_status = 'ready',
+             last_activity_at = ?, version = ?, updated_at = ? WHERE id = ?`,
           Date.now(),
-          caseRow.todo_id
+          Number(todo.version || 1) + 1,
+          Date.now(),
+          todo.id
+        );
+        this.store.run(
+          'INSERT INTO todo_events (id, todo_id, type, payload, created_at) VALUES (?, ?, ?, ?, ?)',
+          randomUUID(),
+          todo.id,
+          'replied',
+          JSON.stringify({ draftId, messageUid, source: 'panel' }),
+          Date.now()
         );
       }
     }
     return this.getDraft(draftId);
   }
 
+  setAnalysisStatus(todoId, status, extra = {}) {
+    this.store.run('UPDATE todos SET analysis_status = ? WHERE id = ?', String(status), todoId);
+    if (extra.draftId) {
+      this.store.run(
+        'INSERT INTO todo_events (id, todo_id, type, payload, created_at) VALUES (?, ?, ?, ?, ?)',
+        randomUUID(),
+        todoId,
+        'analysis',
+        JSON.stringify({ status, ...extra }),
+        Date.now()
+      );
+    }
+  }
+
   /** 抽取实体（不依赖模型，保证稳定）。 */
   extractFacts(item) {
     const context = item.context || {};
     const messages = context.messages || [];
-    // 标题与待办摘要往往比"会话最近 20 条"更贴近问题本身，必须一起参与抽取
     const rawText = [item.title || '', context.lastMessage || '', ...messages.map((message) => message.text)]
       .filter(Boolean)
       .join('\n')
@@ -281,11 +405,41 @@ export class CaseRunner {
       (rawText.match(/\b(?:SDGP\d{6,}|26GC[A-Z]{2}\d{2,}|[A-Z]{2}\d{8,})\b/g) || []).slice(0, 4)
     );
     const env = /正式|生产/.test(rawText) ? '正式环境' : /测试|预发/.test(rawText) ? '测试环境' : '';
-    return { rawText, errors, classes, menus, tableNames, urls, projectCodes, env, keywords: extractKeywords(rawText, { classes, errors, menus, tableNames }) };
+    return {
+      rawText,
+      errors,
+      classes,
+      menus,
+      tableNames,
+      urls,
+      projectCodes,
+      env,
+      keywords: extractKeywords(rawText, { classes, errors, menus, tableNames })
+    };
   }
 
   locateProject(text) {
     return matchProject(this.config.projects, text);
+  }
+
+  /** 事项的来源消息（按时间升序），没有关系记录时回退到会话最近消息。 */
+  todoMessages(todoId) {
+    const rows = this.store.all(
+      `SELECT m.message_uid AS uid, m.sender_name AS senderName, m.direction, m.content_text AS text, m.sent_time AS sentTime
+       FROM todo_messages tm JOIN messages m ON m.message_uid = tm.message_uid
+       WHERE tm.todo_id = ? ORDER BY m.sent_time ASC LIMIT 30`,
+      todoId
+    );
+    if (rows.length) {
+      return rows.map((row) => ({
+        uid: row.uid,
+        from: Number(row.direction) === 1 ? '我' : row.senderName || '',
+        text: String(row.text || '').slice(0, 500),
+        sentTime: row.sentTime
+      }));
+    }
+    const todo = this.store.get('SELECT conversation_id FROM todos WHERE id = ?', todoId);
+    return todo ? this.recentMessages(todo.conversation_id, 20) : [];
   }
 
   recentMessages(conversationId, limit = 20, aroundUid) {
@@ -303,18 +457,17 @@ export class CaseRunner {
     }));
   }
 
-  /** 列出 Case。 */
   list(limit = 50) {
     const rows = this.store.all('SELECT * FROM cases ORDER BY created_at DESC LIMIT ?', Math.min(Number(limit) || 50, 200));
     return rows.map((row) => this.get(row.id));
   }
 }
 
-/** L2 会话卡片：身份 + 项目卡片 + 5 条硬规则 + 任务事实（≤400 字）。 */
+/** L2 会话卡片：身份 + 项目卡片 + 硬规则 + 任务事实（≤400 字）。 */
 export function buildSessionCard({ item, project, facts, claudeSections }) {
   const writable = project ? writableModulesOf(project) : [];
   const lines = [
-    `你正在处理一条来自即时通讯的问题待办：${item.title}`,
+    `你正在处理一条来自即时通讯的问题事项：${item.title}`,
     '',
     project
       ? `项目：${project.name}（产品版本 ${versionOf(project)}）`
@@ -349,16 +502,73 @@ export function layeredRoots(project) {
   return roots;
 }
 
-function fallbackDraft(item, facts, evidence, missing, claudeSections) {
-  const lines = ['## 问题判断', facts.rawText.replace(/\s+/g, ' ').slice(0, 120) || '（消息内容为空）', '', '## 依据'];
-  if (evidence.length) {
-    for (const hit of evidence.slice(0, 10)) lines.push(`- ${hit.relative}:${hit.line} — ${hit.text}`);
-  } else {
-    lines.push('- 未在项目中找到直接依据');
-  }
-  lines.push('', '## 建议处理', '1. 补充定位信息后按报错栈回溯对应服务', '2. 确认问题环境与复现路径', '', '## 待确认项');
-  lines.push(missing.length ? missing.map((value) => `- ${value}`).join('\n') : '- 无');
-  return lines.join('\n');
+/**
+ * 归一化模型输出：既接受新结构，也兼容模型直接返回一段纯文本。
+ */
+export function normalizeStructured(raw) {
+  const value = raw && typeof raw === 'object' ? raw : null;
+  const pickArray = (input) => (Array.isArray(input) ? input : []).map((item) => String(item || '')).filter(Boolean);
+  const text =
+    value && typeof value.replyText === 'string'
+      ? value.replyText
+      : value && typeof value.reply === 'string'
+        ? value.reply
+        : typeof raw === 'string'
+          ? raw
+          : '';
+  return {
+    replyText: stripReportHeadings(text),
+    internalSummary: pickArray(value && (value.internalSummary || value.internal_summary || value.summaryList)),
+    missing: pickArray(value && (value.missing || value.missingList)),
+    confidence: Number((value && (value.confidence !== undefined ? value.confidence : 0.5)) || 0.5),
+    followup: Boolean(value && value.followup)
+  };
+}
+
+/** 去掉四段式标题与 Markdown 标记：这些不该出现在 IM 正文里。 */
+export function stripReportHeadings(text) {
+  return String(text || '')
+    .split('\n')
+    .filter((line) => !/^\s*#{1,6}\s*/.test(line) && !/^\s*(?:[-*+]|\d+[.)])\s+/.test(line))
+    .map((line) => line.replace(/\*\*/g, '').replace(/`/g, '').trim())
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+}
+
+/** 按模式截断到句子边界，绝不把 "## 问题判断" 这类结构自动发出去。 */
+export function clampReply(text, mode) {
+  const limit = REPLY_LIMIT[mode] || REPLY_LIMIT.answer;
+  const clean = stripReportHeadings(text).replace(/\n{2,}/g, '\n').trim();
+  if (clean.length <= limit) return clean;
+  const sliced = clean.slice(0, limit);
+  const lastStop = Math.max(
+    sliced.lastIndexOf('。'),
+    sliced.lastIndexOf('！'),
+    sliced.lastIndexOf('？'),
+    sliced.lastIndexOf('\n')
+  );
+  if (lastStop >= limit * 0.5) return sliced.slice(0, lastStop + 1).trim();
+  return sliced.trim();
+}
+
+function fallbackStructured({ item, facts, evidence, missing, mode }) {
+  const text = facts.rawText.replace(/\s+/g, ' ').trim();
+  const ask = mode === 'followup' || missing.length;
+  const replyText = ask
+    ? `麻烦再补充一下${missing.slice(0, 2).join('和') || '具体页面地址和完整报错'}，我确认后回复你。`
+    : `收到，我先按这个信息排查，稍后给你结论。`;
+  return {
+    replyText,
+    internalSummary: [
+      text.slice(0, 60) || '消息内容为空',
+      evidence.length ? `代码命中 ${evidence.length} 处，可展开查看` : '代码检索没有命中',
+      missing.length ? `待确认：${missing.join('、')}` : '暂无待确认项'
+    ],
+    missing,
+    confidence: 0.3,
+    followup: Boolean(ask)
+  };
 }
 
 function unique(list) {
@@ -384,7 +594,6 @@ function extractKeywords(rawText, facts) {
     (rawText.match(/\b[A-Za-z][A-Za-z0-9_.-]{4,}\b/g) || [])
       .map((token) => token.replace(/[.-]+$/, ''))
       .filter((token) => !STOP_EN.has(token.toLowerCase()))
-      // 过滤域名、文件服务路径等噪声
       .filter((token) => !/\.(com|cn|net|org|io|local)$/i.test(token))
       .filter((token) => !/^(fcs|rcbw)/i.test(token))
       .filter((token) => !/^(im|files?)\./i.test(token))
@@ -399,7 +608,6 @@ function extractKeywords(rawText, facts) {
   const chinese = [...chineseCounter.entries()]
     .sort((a, b) => b[1] - a[1])
     .map(([token]) => token)
-    // 口语化短句对代码检索没有意义，只保留 4 字以上的名词性片段
     .filter((token) => token.length >= 4)
     .filter((token) => !/^(先问|问下|你们|我们|他们|这个|那个|怎么|是不是|能不能|帮忙看)/.test(token));
 

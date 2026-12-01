@@ -254,11 +254,12 @@ export class Syncer {
         }
         const senderName =
           message.direction === 1 ? '我' : knownNames.get(message.senderId) || message.senderId.slice(0, 8);
+        const mentioned = message.mentioned || { userIds: [], all: false };
         const changes = this.store.run(
           `INSERT OR IGNORE INTO messages
              (message_uid, message_id, conversation_id, sender_id, sender_name, direction, message_type,
-              content_raw, content_text, sent_time, is_read, raw_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              content_raw, content_text, sent_time, is_read, raw_json, mentioned_ids, mentioned_all, refer_user_id, synced_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           message.uid,
           message.messageId,
           convId,
@@ -271,7 +272,11 @@ export class Syncer {
           message.sentTime,
           1,
           // 原始 JSON 只用于回溯，超大消息截断存储，避免单条撑大数据库
-          truncateJson(JSON.stringify(message.raw))
+          truncateJson(JSON.stringify(message.raw)),
+          mentioned.userIds.join(','),
+          mentioned.all ? 1 : 0,
+          message.referUserId || '',
+          Date.now()
         );
         if (changes && (changes.changes || changes.changes === 0 ? changes.changes : 0) > 0) inserted += 1;
       }

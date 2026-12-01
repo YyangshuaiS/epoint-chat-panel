@@ -14,6 +14,7 @@ import { McpBridge } from './src/bridge/mcp.js';
 import { Syncer } from './src/sync/syncer.js';
 import { DigestEngine } from './src/engine/digest.js';
 import { TodoEngine } from './src/engine/todo.js';
+import { ItemEngine } from './src/engine/item-engine.js';
 import { ReportEngine } from './src/engine/report.js';
 import { LlmHelper } from './src/engine/llm.js';
 import { CaseRunner } from './src/case/runner.js';
@@ -127,6 +128,7 @@ export function apply(ctx, rawConfig) {
     syncer: null,
     digest: null,
     todo: null,
+    items: null,
     report: null,
     caseRunner: null,
     sender: null,
@@ -166,6 +168,21 @@ export function apply(ctx, rawConfig) {
         }
       }
 
+      // 面板保存过的时效阈值优先
+      const savedThresholds = store.get("SELECT value FROM settings WHERE key = 'thresholds'");
+      if (savedThresholds && savedThresholds.value) {
+        try {
+          const parsed = JSON.parse(savedThresholds.value);
+          if (parsed && typeof parsed === 'object') {
+            for (const key of ['historyWeakHours', 'historyDirectHours', 'idleExpireDays']) {
+              if (Number(parsed[key]) > 0) config[key] = Number(parsed[key]);
+            }
+          }
+        } catch {
+          /* 损坏的阈值退回默认 */
+        }
+      }
+
       const resolvePaths = () => {
         const client = detectClientDir(config.clientDir);
         return {
@@ -187,7 +204,9 @@ export function apply(ctx, rawConfig) {
       });
       state.syncer = syncer;
       state.digest = new DigestEngine({ store, config, llm, logger });
-      state.todo = new TodoEngine({ store, config, llm, logger, syncer });
+      // 事项引擎先装，TodoEngine 只负责查询与状态机
+      state.items = new ItemEngine({ store, config, llm, logger, syncer });
+      state.todo = new TodoEngine({ store, config, llm, logger, syncer, items: state.items });
       state.report = new ReportEngine({ store, config, llm, logger });
       state.caseRunner = new CaseRunner({ store, config, llm, logger, syncer });
       state.sender = new Sender({ bridge, store, config, logger, caseRunner: state.caseRunner });
@@ -200,6 +219,7 @@ export function apply(ctx, rawConfig) {
         syncer,
         digest: state.digest,
         todo: state.todo,
+        items: state.items,
         report: state.report,
         caseRunner: state.caseRunner,
         sender: state.sender,
@@ -297,25 +317,46 @@ export function apply(ctx, rawConfig) {
       syncTimer = setInterval(() => {
         if (stopped) return;
         ensureReady()
-          .then((deps) => {
-            if (deps.syncer.running) return;
-            return deps.syncer.run({ incremental: true }).catch((error) => logger.warn(`定时同步失败：${error.message}`));
+          .then(async (deps) => {
+            if (deps.syncer.running) return null;
+            const result = await deps.syncer.run({ incremental: true }).catch((error) => {
+              logger.warn(`定时同步失败：${error.message}`);
+              return null;
+            });
+            // 同步落库后再分析，避免扫描读到半截数据
+            if (result && result.added) await drainQueue('同步后队列分析');
+            return result;
           })
           .catch((error) => logger.warn(`定时同步初始化失败：${error instanceof Error ? error.message : String(error)}`));
       }, Math.max(15, Number(config.syncIntervalSec) || 60) * 1000);
       if (typeof syncTimer.unref === 'function') syncTimer.unref();
     };
 
+    /** 消费未分析队列：轻量、可重入保护，失败只记日志。 */
+    const drainQueue = (reason) => {
+      if (stopped) return null;
+      return ensureReady()
+        .then((deps) => deps.todo.scan())
+        .then((result) => {
+          if (result && (result.created || result.merged || result.waiting)) {
+            emit('item.updated', {
+              created: result.created || 0,
+              merged: result.merged || 0,
+              waiting: result.waiting || 0,
+              attention: result.attention || 0,
+              expired: result.expired || 0
+            });
+          }
+          return result;
+        })
+        .catch((error) => logger.warn(`${reason}失败：${error instanceof Error ? error.message : String(error)}`));
+    };
+
     const startScan = () => {
       scanTimer = setInterval(() => {
         if (stopped) return;
-        ensureReady()
-          .then((deps) => deps.todo.scan())
-          .then((result) => {
-            if (result && result.created) emit('todo.created', { count: result.created });
-          })
-          .catch((error) => logger.warn(`定时扫描失败：${error instanceof Error ? error.message : String(error)}`));
-      }, Math.max(60, Number(config.scanIntervalSec) || 300) * 1000);
+        drainQueue('队列分析');
+      }, Math.max(30, Number(config.analysisIntervalSec) || 120) * 1000);
       if (typeof scanTimer.unref === 'function') scanTimer.unref();
     };
 

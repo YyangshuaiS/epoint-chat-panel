@@ -94,6 +94,20 @@ export const DEFAULT_CONFIG = {
   settingPath: '',
   syncIntervalSec: 60,
   scanIntervalSec: 300,
+  /** 事项队列轮询间隔：只要还有未分析消息就更快回收。 */
+  analysisIntervalSec: 120,
+  /** 历史回看窗口：弱信号 24 小时，直接找我 72 小时。 */
+  historyWeakHours: 24,
+  historyDirectHours: 72,
+  /** 无活动事项自动过期天数（置顶/有截止时间/稍后中的不参与）。 */
+  idleExpireDays: 7,
+  /** 私聊静默：未读 15 分钟、已读未回 30 分钟才进候选。 */
+  privateUnreadDelayMin: 15,
+  privateReplyDelayMin: 30,
+  /** 关注摘要回看天数。 */
+  attentionDays: 3,
+  /** 发送成功后是否自动切下一条（默认关闭，避免误切）。 */
+  autoNextAfterSend: false,
   /** 首次全量同步单会话翻页上限（保护）。 */
   maxPagesPerConversation: 600,
   autoFollowup: true,
