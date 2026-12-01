@@ -6,7 +6,7 @@
 
 ## 一、一句话状态
 
-DSH 插件 `@local/epoint-chat-panel` 已开发完成、安装生效、在真实数据上跑通；面板已从浮层改为「主区域整页」，入口在对话标题栏左上与侧边栏「更多」菜单。当前待用户确认的只有外观细节与两处未实测路径。
+DSH 插件 `@local/epoint-chat-panel` 已开发完成、安装生效、在真实数据上跑通；面板已从浮层改为「主区域整页」，入口在左侧栏全局面板行。当前待用户确认的只有外观细节与两处未实测路径。
 
 ## 二、交付物
 
@@ -34,7 +34,7 @@ DSH 插件 `@local/epoint-chat-panel` 已开发完成、安装生效、在真实
 - MCP 端口 `127.0.0.1:9527` 在监听；`status` 接口返回 `bridge.ok=true`；
 - 模型 `commandcode / deepseek/deepseek-v4.1-flash` 可用，调用走低推理档；
 - 发送补丁：三处均已生效，但 `status.js` 提示「可升级」（新版本补丁含白名单校验，当前装的是旧版）；
-- 面板槽位：`main`（key=`epoint-chat-panel`）、`conversation.header.leading`、`sidebar.panellist.actions` 均已注册。
+- 面板槽位：`main`（key=`epoint-chat-panel`）、`sidebar.panellist`（左侧栏全局面板行）均已注册。
 
 ## 五、关键设计决策与原因
 
@@ -66,7 +66,7 @@ Host 侧 op 一览见 `src/api/routes.js`（`status / sync / listConversations /
 
 | 优先级 | 事项 | 说明 |
 |---|---|---|
-| 高 | **面板入口位置** | 用户希望入口在侧边栏左上（「插件/自动化任务/更多」那一组）。DSH 只开放了该列表的「更多」菜单（`sidebar.panellist.actions`），已把「通讯面板」放进「更多」；若要直接在列表里多一行，只能替换整个 `sidebar`（会顶掉自带工作区列表），需用户确认 |
+| 高 | **面板入口位置** | 已解决：入口注册到 `sidebar.panellist`（左侧栏全局面板行，与「插件」「自动化任务」并列），点击由外壳选中 `main` 面板；不再占「更多」菜单（`sidebar.panellist.actions`），标题栏「通讯」入口已按用户要求移除 |
 | 高 | 面板背景 | 装了壁纸插件时 `--dsw-alias-bg-base` 被置为透明，导致面板透出壁纸。**刚改为 `--dsw-alias-bg-layer-1` 并上抬卡片/控件底色，尚未经用户确认** |
 | 中 | 自动追问「放行」路径 | 只验证了拒绝路径（系统账号、外部客户），真发会打扰同事，需用户指定可接受会话 |
 | 中 | 补丁升级 | 新版补丁加了 `isSendAllowed` 校验与标注去重；当前客户端是旧版，升级需再关一次客户端 |

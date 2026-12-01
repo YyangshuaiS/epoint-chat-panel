@@ -36,12 +36,13 @@ node scripts/patch-mcp/revert.js          # 回滚
 8. **不要用 `String.replace` 配模糊锚点**改大文件：`return {` 这类片段会命中错误位置把代码截断。用长锚点或按函数边界切。
 9. **面板信息架构（2026-11-30 重设计）**：一级导航只有「工作 / 任务清单 / 审计 / 设置」；「待办 / 消息 / 办理」是工作内的三个视图，Case 不再占一级页签。所有 UI 组件都在 `client.js`，状态由 `useWorkData`（待办与消息筛选、摘要、导出）和 `useCaseData`（Case 草稿、保存、发送回执）集中持有，页面切走不卸载以保留状态。实施与验收记录见 `docs/plans/2026-11-30-ui-ux-redesign-实施记录.md`。
 10. **壁纸模式下品牌色可能等于白色**：`--dsw-alias-brand-primary` 在壁纸/自定义主题下会被主题覆盖成接近底色的颜色，实心品牌主按钮会变成「白底白字」。`client.js` 的 `useThemeGuard` 会实测底色透明度与「品牌色 vs 白字」对比度，不足时给根节点加 `epcp-brand-low`，主按钮改成描边款并同步徽标/选中态配色；改按钮配色时不要绕过这个守卫。
+11. **左侧栏入口用 `sidebar.panellist`**：全局面板行注册 `{ name:'sidebar.panellist', id, order, label }` + 图标组件，行按钮、标签、选中态与固定/取消固定由外壳托管；`sidebar.panellist.actions` 只是「更多」菜单的内容槽，注册进去的入口永远进不了左侧栏列表。
 
 ## 目录
 
 ```
 index.js        Host：装配服务、HTTP 路由(/epoint-chat-panel/api)、定时器、4 个 agent 工具
-client.js       面板 UI：main 整页 + 标题栏入口 + 侧边栏「更多」菜单入口
+client.js       面板 UI：main 整页 + 左侧栏全局面板行入口
 src/bridge/     MCP 客户端、令牌解密（内存中，不落盘）
 src/store/      SQLite 迁移与连接
 src/sync/       增量/续拉同步 + 姓名补全

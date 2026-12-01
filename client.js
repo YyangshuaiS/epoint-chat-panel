@@ -32,14 +32,6 @@ window.__ModuleLoader__.load({
       }
       return layoutRef;
     }
-    function openPanel() {
-      resolveLayout();
-      try {
-        if (layoutRef && typeof layoutRef.selectPanel === 'function') layoutRef.selectPanel(PANEL_ID);
-      } catch (error) {
-        console.error('[epoint-chat-panel] 打开面板失败', error);
-      }
-    }
     function closePanel() {
       resolveLayout();
       try {
@@ -4088,32 +4080,13 @@ window.__ModuleLoader__.load({
     }
 
     // ======================================================================
-    // 入口：侧边栏「更多」菜单 + 对话标题左侧
+    // 入口：左侧栏全局面板行
     // ======================================================================
-    const ENTRY_CSS = `
-.epcp-entry{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;font-size:12px;font-family:inherit}
-.epcp-entry:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
-.epcp-entryGlyph{width:16px;height:16px;display:block}
-.epcp-menuRow{display:flex;align-items:center;gap:8px;width:100%;height:32px;padding:0 10px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary);cursor:pointer;font-size:13px;font-family:inherit;text-align:left}
-.epcp-menuRow:hover{background:var(--dsw-alias-bg-layer-2)}
-.epcp-menuIcon{width:16px;height:16px;flex:0 0 auto;opacity:.85}
-`;
-
-    /** 入口组件不在面板作用域内，单独把样式挂到 head 上（只挂一次）。 */
-    function useEntryStyles() {
-      useEffect(() => {
-        const id = 'epcp-entry-style';
-        if (document.getElementById(id)) return;
-        const style = document.createElement('style');
-        style.id = id;
-        style.textContent = ENTRY_CSS;
-        document.head.appendChild(style);
-      }, []);
-    }
 
     function ChatGlyph(props) {
       return h('svg', {
-        className: props.className || 'epcp-entryGlyph',
+        className: props.className,
+        style: props.style,
         viewBox: '0 0 36 36',
         'aria-hidden': 'true',
         focusable: 'false'
@@ -4132,28 +4105,9 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function PanellistEntry() {
-      useEntryStyles();
-      return h('button', {
-        type: 'button',
-        className: 'epcp-menuRow',
-        title: '打开新点通讯面板',
-        onClick: openPanel
-      }, h(ChatGlyph, { className: 'epcp-menuIcon' }), h('span', null, '通讯面板'));
-    }
-
-    function HeaderEntry() {
-      useEntryStyles();
-      return h('button', {
-        type: 'button',
-        className: 'epcp-entry',
-        title: '打开新点通讯面板',
-        'aria-label': '打开新点通讯面板',
-        onClick: openPanel
-      },
-        h(ChatGlyph, { className: 'epcp-entryGlyph' }),
-        h('span', null, '通讯')
-      );
+    /** 左侧栏全局面板行的图标：行按钮、标签、选中态与固定操作由外壳托管。 */
+    function PanelIcon({ size = 16 }) {
+      return h(ChatGlyph, { style: { width: size, height: size, display: 'block' } });
     }
 
     return {
@@ -4164,15 +4118,12 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('main', () =>
           ctx.slots.register({ name: 'main', key: PANEL_ID }, Panel)
         );
-        // 左上角入口：对话标题前的全局导航位，没有会话时也在
-        ctx.slots.inject('conversation.header.leading', () =>
-          ctx.slots.register({ name: 'conversation.header.leading' }, HeaderEntry)
-        );
-        // 侧边栏导航区的「更多」菜单里加一行，点它切换到完整面板页
-        ctx.slots.inject('sidebar.panellist.actions', () =>
+        // 左侧栏全局面板行：点击由外壳选中 main 面板（PANEL_ID），
+        // 行的按钮、标签、选中态与固定/取消固定都由 DSH 侧边栏托管。
+        ctx.slots.inject('sidebar.panellist', () =>
           ctx.slots.register(
-            { name: 'sidebar.panellist.actions', id: 'epoint-chat-panel', order: 10, label: () => '通讯面板' },
-            PanellistEntry
+            { name: 'sidebar.panellist', id: PANEL_ID, order: 5, label: () => '通讯面板' },
+            PanelIcon
           )
         );
       }
