@@ -27,20 +27,35 @@ export class LlmHelper {
   constructor(ctx, logger, options = {}) {
     this.ctx = ctx;
     this.logger = logger;
-    /** 插件固定路由：默认官方 DeepSeek，不跟随 DSH 当前的第三方套餐选择。 */
-    this.preferredProvider = String(options.provider || '').trim();
-    this.preferredModel = String(options.model || '').trim();
-    /** 结构化任务用低推理档，避免正文被推理吃光。 */
-    this.preferredEffort = options.reasoningEffort || 'low';
+    /**
+     * 直接持有配置引用：面板改了模型配置，下一次调用立即生效。
+     * 兼容旧调用（传 provider/model/reasoningEffort 而不是 config）。
+     */
+    this.config = options.config || {
+      llmProvider: options.provider,
+      llmModel: options.model,
+      llmReasoningEffort: options.reasoningEffort
+    };
   }
 
-  /** 解析当前模型；配置了官方 provider/model 时优先使用固定路由。 */
+  /** 当前固定路由（可能为空，空则跟随 DSH 默认模型）。 */
+  route() {
+    const config = this.config || {};
+    return {
+      provider: String(config.llmProvider || '').trim(),
+      model: String(config.llmModel || '').trim(),
+      effort: config.llmReasoningEffort || 'low'
+    };
+  }
+
+  /** 解析当前模型；配置了 provider/model 时优先使用固定路由。 */
   selection() {
-    if (this.preferredProvider && this.preferredModel) {
+    const route = this.route();
+    if (route.provider && route.model) {
       return {
-        provider: this.preferredProvider,
-        model: this.preferredModel,
-        reasoningEffort: this.preferredEffort,
+        provider: route.provider,
+        model: route.model,
+        reasoningEffort: route.effort,
         pinned: true
       };
     }
@@ -91,8 +106,9 @@ export class LlmHelper {
 
     // 推理档位：优先用户指定，其次低档，最后不加
     const efforts = [];
+    const preferredEffort = this.route().effort;
     if (request.reasoningEffort !== undefined) efforts.push(request.reasoningEffort);
-    else if (this.preferredEffort) efforts.push(this.preferredEffort);
+    else if (preferredEffort) efforts.push(preferredEffort);
     efforts.push(undefined);
 
     let lastError = null;

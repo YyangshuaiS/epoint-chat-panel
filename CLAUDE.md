@@ -28,6 +28,8 @@ node scripts/selftest-items.mjs   # 聚合 / 免打扰矩阵 / 时效 / 状态�
 node scripts/selftest-flow.mjs    # API 全链路 / 版本保护 / 发送语义
 node scripts/selftest-report.mjs  # 任务生成隔离 / 来源归因 / 导出
 node scripts/selftest-llm.mjs     # 官方 deepseek-account 固定路由
+node scripts/selftest-immediate.mjs # 手动「分析新消息」的立即分析语义
+node scripts/selftest-config.mjs    # 配置白名单 / 校验 / 持久化往返
 
 # 旧待办保守合并（先预览，确认后再 --apply；默认不写库）
 node scripts/migrate-items.mjs
@@ -53,6 +55,10 @@ node scripts/migrate-items.mjs --apply
 15. **左侧栏入口用 `sidebar.panellist`**：全局面板行注册 `{ name:'sidebar.panellist', id, order, label }` + 图标组件，行按钮、标签、选中态与固定/取消固定由外壳托管；`sidebar.panellist.actions` 只是「更多」菜单的内容槽，注册进去的入口永远进不了左侧栏列表。
 16. **事项必须保留历史上下文**：建卡/合并时把触发消息之前最多 12 条同会话记录以 `context` 关系挂到事项，`context` 不计入来源消息数；插件启动时对缺少上下文的旧卡幂等补齐。详情和草稿都取“最近 N 条”而不是最早 N 条；关键消息过滤纯图片/文件。草稿待确认项要按真实缺失判断，已有 URL/菜单时禁止再追问页面地址；复用已有 Case 时必须重新装配 `context.messages`，不能沿用旧缓存。
 17. **分类、快捷忽略与任务来源（2026-12-01 补充）**：事项分类只按 `conversations.conversation_type`（1 私聊 / 3 群组），不要再用 responsibility 推导「私聊待回」；列表快捷忽略固定 `scope='todo'`，只关闭当前卡、不抑制会话，撤销会清理该规则；「忽略整个会话」必须走原确认弹窗。任务清单的标题、内容和条数必须保持原生成逻辑，来源在生成完成后按任务文本与当天消息独立归因，不得把来源字段塞进生成提示词或反向影响任务归纳；旧报告没有可靠来源时显示「来源待核对（旧版清单）」。
+18. **发送后本机界面回显（2026-12-01）**：客户端 `preload.js` 开头是 `const window = global`，preload 里的 `window` 不是页面 window，看不到页面业务层的 `window.RongIM`；因此补丁必须在发送成功后用 `webFrame.executeJavaScript(code)` 在页面上下文回显：`Message.get({...position:2})` 按正文回查该会话最新一条我方消息 → `Message._push(msg)` → `Conversation.observerList.notify(null, null, msg)`。直接在 preload 里写 `window.RongIM.dataModel.Message` 会静默失效（SDK 的 onSuccess 也不回传 messageId）。只写内存缓存、不写 SDK 本地库，避免重启后与服务端消息重复；`epointmessage`（文件助手）等系统会话的聊天窗不响应此通知，普通私聊/群聊正常。
+
+19. **手动「分析新消息」走 immediate**：面板按钮调用 `scanTodos({ immediate: true })`，只放开「私聊静默等待（next_retry_at）」这一道闸门；历史时效、失败退避（waiting_retry）、已定性终态（attention/no_action 等）一律不变，定时器仍用 `scan({})`。改这块看 `src/engine/item-engine.js` 的 analyze/pickQueue/prepare，回归跑 `scripts/selftest-immediate.mjs`。
+20. **配置项走白名单**：可编辑项只在 `src/config.js` 的 `CONFIG_FIELDS` 里声明，面板保存写入 `settings.runtimeConfig`，启动时由 `applyConfigPatch` 覆盖默认值；`getSettings` 回 `fields/values/paths`，`updateConfig` 只认白名单。模型路由每次调用都读 config（`LlmHelper.route()`），同步/分析定时器每轮重读间隔，所以大部分改动保存即生效；`dataDir`/`dbPath` 涉及已打开的库，必须重载插件。新增配置项要同时改 `CONFIG_FIELDS` 与设置页分组，不要在业务代码里直接读 `process.env`。模型下拉的数据来自 `llmCatalog`（内部调 `ctx.llm.listProviders()/listModels()/resolveModelInfo()`），不要在插件里硬编码 provider/model 列表。
 
 ## 目录
 

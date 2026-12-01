@@ -33,9 +33,28 @@
    node scripts/patch-mcp/revert.js          # 回滚
    ```
    详见 [scripts/patch-mcp/README.md](scripts/patch-mcp/README.md)。
-3. **确认数据目录**：聊天数据写入 `$DSH_HOME/epoint-chat-panel/panel.db`（默认 `~/.dsh/epoint-chat-panel/panel.db`），可用环境变量 `EPOINT_CHAT_PANEL_DB` 覆盖。
+3. **确认数据目录**：聊天数据默认写入 `$DSH_HOME/epoint-chat-panel/panel.db`（即 `~/.dsh/epoint-chat-panel/panel.db`），可在设置页或 `cordis.patch.yml` 里改，环境变量 `EPOINT_CHAT_PANEL_DB` 只作兜底。
 
-插件配置写在 `cordis.patch.yml` 的 `config` 里：MCP 端口、同步/扫描间隔、每天任务条数、自动追问开关与上限等。模型默认固定为官方 DeepSeek 账号 `deepseek-account / deepseek-flash`，不跟随 DSH 当前的第三方套餐默认路由；如需改回跟随默认模型，把 `llmProvider` 和 `llmModel` 置空。
+### 配置项（换一台机器 / 换一个人用）
+
+面板左下「设置」里可以直接编辑全部配置项，保存后写入本地库 `settings.runtimeConfig`。优先级：**面板保存 > `cordis.patch.yml` 的 config > 内置默认值**。
+
+| 分组 | 配置项 | 说明 |
+|---|---|---|
+| 连接与位置 | `clientDir` | 通讯客户端安装目录（含 `resources/app.asar`）；留空自动探测 |
+| | `settingPath` | 客户端 `setting_rong.json`（MCP 令牌来源）；留空自动探测 |
+| | `mcpHost` / `mcpPort` | 客户端内置 MCP 服务地址，默认 `127.0.0.1:9527` |
+| | `dataDir` | 插件数据目录（panel.db / 日志 / 导出）；**改完需重载插件** |
+| | `dbPath` | 消息数据库文件，可填 .db 或目录；**改完需重载插件** |
+| 模型 | `llmProvider` / `llmModel` | 从 DSH 当前模型目录下拉选择；都选「跟随默认」= 不固定 |
+| | `llmReasoningEffort` | 按所选模型支持的档位下拉；任务清单必须选不推理档 |
+| 节奏 | `syncIntervalSec` / `analysisIntervalSec` | 同步与分析间隔（秒），下一轮生效 |
+| 阈值 | `historyWeakHours`、`historyDirectHours`、`idleExpireDays`、`privateUnreadDelayMin`、`privateReplyDelayMin`、`attentionDays` | 回看窗口、私聊静默与归档天数 |
+| 任务清单 | `perDayTasks` / `keepWeekend` | 每天条数、是否含周末 |
+| 自动追问 | `autoFollowup` / `autoFollowupDailyLimit` / `autoFollowupCooldownMin` | 开关、单会话每日上限、冷却 |
+| 数据 | `projects` / `followupTemplates` | JSON 数组，设置页可直接编辑 |
+
+换机器最常要动的是「客户端安装目录」和「数据目录」两项；其余留空即按默认规则自动探测。改动写在 `src/config.js` 的 `CONFIG_FIELDS`（白名单），校验规则与面板表单同源。
 
 ## 数据流向（务必了解）
 

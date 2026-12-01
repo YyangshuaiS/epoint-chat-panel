@@ -1257,7 +1257,7 @@ window.__ModuleLoader__.load({
       const scanTodos = useCallback(async () => {
         setTodoOp((prev) => Object.assign({}, prev, { scanning: true }));
         try {
-          const result = await call('scanTodos', { force: true });
+          const result = await call('scanTodos', { force: true, immediate: true });
           if (result && result.skipped) {
             notify({ tone: 'warning', text: '已有一轮扫描在进行，稍后自动刷新' });
           } else {
@@ -1266,8 +1266,8 @@ window.__ModuleLoader__.load({
             notify({
               tone: created ? 'success' : 'info',
               text: created
-                ? '扫描完成：新增 ' + created + ' 条待办（候选 ' + candidates + ' 个会话）'
-                : '扫描完成：本次没有新的待办（候选 ' + candidates + ' 个会话）'
+                ? '扫描完成：新增 ' + created + ' 条待办（新登记 ' + candidates + ' 条消息）'
+                : '扫描完成：本次没有新的待办（新登记 ' + candidates + ' 条消息）'
             });
           }
           await loadTodos(true);
@@ -1473,6 +1473,7 @@ window.__ModuleLoader__.load({
       const [timelineOpen, setTimelineOpen] = useState(false);
       const [attention, setAttention] = useState([]);
       const [dismissal, setDismissal] = useState(null);
+      const [closedDraft, setClosedDraft] = useState({ todoId: '', draftId: '' });
 
       const listGuard = useRef(null);
       if (!listGuard.current) listGuard.current = createLatestGuard();
@@ -1484,6 +1485,8 @@ window.__ModuleLoader__.load({
       replyRef.current = reply;
       const detailRef = useRef(detail);
       detailRef.current = detail;
+      const closedRef = useRef(closedDraft);
+      closedRef.current = closedDraft;
       const notify = app.notify;
 
       const refreshCounts = useCallback(async () => {
@@ -1537,7 +1540,7 @@ window.__ModuleLoader__.load({
             messages: (data && data.messages) || [],
             events: (data && data.events) || [],
             caseId: (data && data.caseId) || '',
-            draft: (data && data.draft) || null,
+            draft: (data && data.draft && !(closedRef.current.todoId === id && closedRef.current.draftId === data.draft.id)) ? data.draft : null,
             keyMessages: (data && data.keyMessages) || [],
             loading: false,
             error: ''
@@ -1548,6 +1551,7 @@ window.__ModuleLoader__.load({
       }, []);
 
       const select = useCallback((id) => {
+        setClosedDraft({ todoId: '', draftId: '' });
         setSelectedId(id);
         setReceipt(null);
         setSendIssue(null);
@@ -1615,7 +1619,7 @@ window.__ModuleLoader__.load({
       const scan = useCallback(async () => {
         setOp((prev) => Object.assign({}, prev, { scanning: true }));
         try {
-          const result = await call('scanTodos', {});
+          const result = await call('scanTodos', { immediate: true });
           if (result && result.skipped) {
             notify({ tone: 'warning', text: '已有一轮分析在进行，稍后自动刷新' });
           } else {
@@ -1641,6 +1645,7 @@ window.__ModuleLoader__.load({
       const analyze = useCallback(async (mode) => {
         const todo = detailRef.current.todo;
         if (!todo) return null;
+        setClosedDraft({ todoId: '', draftId: '' });
         setOp((prev) => Object.assign({}, prev, { analyzing: true }));
         setSendIssue(null);
         try {
@@ -1662,6 +1667,7 @@ window.__ModuleLoader__.load({
       const manual = useCallback(async () => {
         const todo = detailRef.current.todo;
         if (!todo) return;
+        setClosedDraft({ todoId: '', draftId: '' });
         setOp((prev) => Object.assign({}, prev, { analyzing: true }));
         try {
           await call('manualDraft', { todoId: todo.id, replyText: '' });
@@ -1748,6 +1754,23 @@ window.__ModuleLoader__.load({
           setOp((prev) => Object.assign({}, prev, { sending: false }));
         }
       }, [loadDetail, loadList, refreshCounts, notify]);
+
+      /** 取消：收起草稿编辑区回到办理入口；本地未保存的修改先落库，避免误丢。 */
+      const closeDraft = useCallback(async () => {
+        const current = detailRef.current;
+        if (!current.draft) return;
+        if (replyRef.current.dirty) {
+          const saved = await save();
+          if (saved && saved.ok === false) return;
+        }
+        setClosedDraft({ todoId: current.id, draftId: current.draft.id });
+        setDetail((prev) => Object.assign({}, prev, { draft: null }));
+        setReply({ todoId: current.todo ? current.todo.id : '', draftId: '', text: '', base: '', dirty: false, savedAt: 0, stale: false });
+        setSendIssue(null);
+        setDiagOpen(false);
+        if (app.setDirty) app.setDirty('workbench-draft', false);
+        notify({ tone: 'info', text: '已收起草稿，回到办理入口；草稿仍保留在服务器上' });
+      }, [app, notify, save]);
 
       const statusAction = useCallback(async (action, payload) => {
         const todo = detailRef.current.todo;
@@ -1862,6 +1885,7 @@ window.__ModuleLoader__.load({
         timelineOpen: timelineOpen, toggleTimeline: () => setTimelineOpen((value) => !value),
         loadList: loadList, loadDetail: loadDetail, refreshCounts: refreshCounts,
         scan: scan, analyze: analyze, manual: manual, save: save, send: send, statusAction: statusAction,
+        closeDraft: closeDraft,
         dismissTodo: dismissConversation
       };
     }
@@ -2436,7 +2460,7 @@ window.__ModuleLoader__.load({
               loading: wb.op.scanning,
               busyText: '分析中',
               onClick: wb.scan,
-              title: '只处理还没分析过的新消息，不再重扫全部历史'
+              title: '手动分析尚未处理的新消息：立即分析，不再等私聊静默期'
             }, '分析新消息')
           )
         ),
@@ -2607,6 +2631,11 @@ window.__ModuleLoader__.load({
           if (wb.diagOpen) {
             event.preventDefault();
             wb.toggleDiag();
+            return;
+          }
+          if (draft && wb.closeDraft) {
+            event.preventDefault();
+            wb.closeDraft();
           }
         }
       };
@@ -2669,7 +2698,8 @@ window.__ModuleLoader__.load({
           }, '发送到「' + (target || '会话') + '」'),
           h(Button, { size: 'md', icon: 'save', loading: wb.op.saving, disabled: busy || !wb.reply.dirty, onClick: wb.save }, '保存'),
           h(Button, { size: 'md', icon: 'chat', disabled: busy, onClick: () => wb.analyze('followup') }, '改为追问'),
-          h(Button, { size: 'md', icon: 'restore', disabled: busy, onClick: () => wb.analyze('answer') }, '重新生成')
+          h(Button, { size: 'md', icon: 'restore', disabled: busy, onClick: () => wb.analyze('answer') }, '重新生成'),
+          h(Button, { size: 'md', variant: 'ghost', disabled: busy, onClick: wb.closeDraft, title: '收起草稿，回到办理入口；草稿保留在服务器，不会丢失' }, '取消')
         ),
         issue
           ? h(InlineAlert, {
@@ -4036,90 +4066,323 @@ window.__ModuleLoader__.load({
     // ======================================================================
     function SettingsPage(props) {
       const app = props.app;
-      const config = app.config;
-      const status = app.status;
+      const cfg = app.config;
+      const fields = (cfg && Array.isArray(cfg.fields)) ? cfg.fields : [];
+      const valuesKey = cfg && cfg.values ? JSON.stringify(cfg.values) : '';
+      const [form, setForm] = useState({});
+      const [base, setBase] = useState({});
+      const [saving, setSaving] = useState(false);
+      const [message, setMessage] = useState(null);
       const [words, setWords] = useState('');
       const [savedWords, setSavedWords] = useState('');
-      const [saveState, setSaveState] = useState({ saving: false, message: '', tone: 'info' });
-      const loaded = Boolean(config && Array.isArray(config.sensitiveWords));
+      const [wordState, setWordState] = useState({ saving: false, message: '', tone: 'info' });
+      const [catalog, setCatalog] = useState(null);
+
+      const toForm = (values, list) => {
+        const next = {};
+        for (const field of list) {
+          const value = values ? values[field.key] : '';
+          next[field.key] = field.type === 'json'
+            ? JSON.stringify(value == null ? [] : value, null, 2)
+            : (value == null ? '' : String(value));
+        }
+        return next;
+      };
 
       useEffect(() => {
-        if (!loaded) return;
-        const text = config.sensitiveWords.join('、');
-        setWords(text);
-        setSavedWords(text);
-      }, [loaded, config]);
+        if (!valuesKey) return;
+        const next = toForm(JSON.parse(valuesKey), (cfg && cfg.fields) || []);
+        setForm(next);
+        setBase(next);
+      }, [valuesKey]);
 
-      const dirty = words !== savedWords;
+      const wordsText = cfg && Array.isArray(cfg.sensitiveWords) ? cfg.sensitiveWords.join('、') : '';
+      useEffect(() => {
+        if (!cfg || !Array.isArray(cfg.sensitiveWords)) return;
+        setWords(wordsText);
+        setSavedWords(wordsText);
+      }, [wordsText]);
 
       useEffect(() => {
-        app.setDirty('settings-words', dirty);
-        return () => app.setDirty('settings-words', false);
-      }, [dirty, app]);
+        let alive = true;
+        call('llmCatalog')
+          .then((data) => { if (alive) setCatalog(data); })
+          .catch(() => { /* 模型目录拿不到时退回手填 */ });
+        return () => { alive = false; };
+      }, []);
+
+      const dirty = JSON.stringify(form) !== JSON.stringify(base);
+      const wordsDirty = words !== savedWords;
+
+      useEffect(() => {
+        app.setDirty('settings', dirty || wordsDirty);
+        return () => app.setDirty('settings', false);
+      }, [dirty, wordsDirty, app]);
+
+      const setField = (key, value) => setForm((prev) => Object.assign({}, prev, { [key]: value }));
 
       const save = async () => {
-        if (!loaded) {
-          setSaveState({ saving: false, message: '配置还没加载完，请稍后重试', tone: 'warning' });
-          return;
+        const payload = {};
+        for (const field of fields) {
+          const raw = form[field.key];
+          if (field.type === 'number' && String(raw == null ? '' : raw).trim() === '') continue;
+          if (field.type === 'json') {
+            try {
+              payload[field.key] = JSON.parse(String(raw == null ? '[]' : raw));
+            } catch {
+              setMessage({ tone: 'error', text: field.label + ' 不是合法 JSON，请检查后再保存' });
+              return;
+            }
+          } else {
+            payload[field.key] = raw;
+          }
         }
+        setSaving(true);
+        setMessage(null);
+        try {
+          const result = await call('updateConfig', { values: payload });
+          if (result && result.ok === false) {
+            setMessage({ tone: 'error', text: result.error || '保存失败' });
+            return;
+          }
+          const restart = (result && result.restart) || [];
+          setMessage({
+            tone: restart.length ? 'warning' : 'success',
+            text: restart.length
+              ? '已保存；' + restart.join('、') + ' 需要重载插件后生效'
+              : '配置已保存并立即生效 · ' + fmtClock(Date.now())
+          });
+          if (app.refreshConfig) await app.refreshConfig();
+        } catch (error) {
+          setMessage({ tone: 'error', text: '保存失败：' + errorText(error) });
+        } finally {
+          setSaving(false);
+        }
+      };
+
+      const saveWords = async () => {
+        if (!cfg) return;
         const list = words.split(/[、,，\s]+/).map((word) => word.trim()).filter(Boolean);
         if (!list.length) {
-          setSaveState({ saving: false, message: '敏感词不能为空：清空会让自动发送失去保护', tone: 'error' });
+          setWordState({ saving: false, message: '敏感词不能为空：清空会让自动发送失去保护', tone: 'error' });
           return;
         }
-        setSaveState({ saving: true, message: '正在保存…', tone: 'info' });
+        setWordState({ saving: true, message: '正在保存…', tone: 'info' });
         try {
           await call('updateSensitiveWords', { words: list });
           const text = list.join('、');
           setWords(text);
           setSavedWords(text);
-          setSaveState({ saving: false, message: '已保存 ' + list.length + ' 个敏感词 · ' + fmtClock(Date.now()), tone: 'success' });
+          setWordState({ saving: false, message: '已保存 ' + list.length + ' 个敏感词 · ' + fmtClock(Date.now()), tone: 'success' });
         } catch (saveError) {
-          setSaveState({ saving: false, message: '保存失败：' + errorText(saveError), tone: 'error' });
+          setWordState({ saving: false, message: '保存失败：' + errorText(saveError), tone: 'error' });
         }
       };
 
-      const runtime = (config && config.config) || {};
-      const bridge = (status && status.bridge) || {};
-      const patch = (status && status.patch) || {};
-      const llm = (status && status.llm) || {};
+      const runtime = (cfg && cfg.config) || {};
+      const bridge = (app.status && app.status.bridge) || {};
+      const patch = (app.status && app.status.patch) || {};
+      const llm = (app.status && app.status.llm) || {};
+      const paths = (cfg && cfg.paths) || {};
+      const groupFields = (group) => fields.filter((field) => field.group === group);
+      const groupDirty = (group) => groupFields(group).some((field) => form[field.key] !== base[field.key]);
+
+      const catalogGroups = () => (catalog && Array.isArray(catalog.groups)) ? catalog.groups : [];
+
+      const providerOptions = () => {
+        const list = [{ value: '', label: '跟随 DSH 默认模型（不固定）' }];
+        for (const group of catalogGroups()) {
+          list.push({ value: group.id, label: group.name + '（' + (group.models || []).length + ' 个模型）' });
+        }
+        const current = String(form.llmProvider || '');
+        if (current && !list.some((item) => item.value === current)) {
+          list.push({ value: current, label: current + '（当前值，未在 DSH 中找到）' });
+        }
+        return list;
+      };
+
+      const modelOptions = () => {
+        const providerId = String(form.llmProvider || '');
+        if (!providerId) return [{ value: '', label: '先选择模型提供方' }];
+        const list = [];
+        for (const group of catalogGroups()) {
+          if (providerId && group.id !== providerId) continue;
+          for (const model of group.models || []) {
+            list.push({
+              value: model.id,
+              label: providerId ? model.name : group.name + ' / ' + model.name
+            });
+          }
+        }
+        const current = String(form.llmModel || '');
+        if (current && !list.some((item) => item.value === current)) {
+          list.push({ value: current, label: current + '（当前值，未在 DSH 中找到）' });
+        }
+        return list;
+      };
+
+      const effortOptions = () => {
+        const providerId = String(form.llmProvider || '');
+        const modelId = String(form.llmModel || '');
+        const group = catalogGroups().find((item) => item.id === providerId);
+        const model = group && (group.models || []).find((item) => item.id === modelId);
+        if (model && Array.isArray(model.efforts) && model.efforts.length) {
+          return model.efforts.map((effort) => ({ value: effort.id, label: effort.name || effort.id }));
+        }
+        return [
+          { value: 'none', label: 'none（不推理）' },
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' }
+        ];
+      };
+
+      const renderModelSelect = (field) => {
+        const options = field.key === 'llmProvider' ? providerOptions() : modelOptions();
+        const value = String(form[field.key] == null ? '' : form[field.key]);
+        return h('select', {
+          className: 'epcp-select',
+          value: value,
+          disabled: field.key === 'llmModel' && !String(form.llmProvider || ''),
+          onChange: (event) => {
+            const next = event.target.value;
+            if (field.key === 'llmProvider') {
+              // 换提供方时自动带出该提供方的第一个模型，避免「有提供方无模型」的无效组合
+              const group = catalogGroups().find((item) => item.id === next);
+              const firstModel = group && group.models && group.models[0] ? group.models[0].id : '';
+              setForm((prev) => Object.assign({}, prev, { llmProvider: next, llmModel: next ? firstModel : '' }));
+            } else {
+              setField(field.key, next);
+            }
+          }
+        }, options.map((option) => h('option', { key: option.value, value: option.value }, option.label)));
+      };
+
+      const modelDefaultText = () => {
+        const selection = catalog && catalog.default;
+        if (!selection) return null;
+        return h('p', { className: 'epcp-meta' }, 'DSH 当前默认：' + selection.provider + ' / ' + selection.model
+          + (selection.reasoningEffort ? ' · ' + selection.reasoningEffort : ''));
+      };
+
+      const renderField = (field) => {
+        const value = form[field.key];
+        const changed = value !== base[field.key];
+        const label = h('span', { className: 'epcp-fieldLabel' },
+          field.label,
+          field.restart ? h(Badge, { tone: 'neutral' }, '需重载') : null,
+          changed ? h(Badge, { tone: 'warning' }, '已改') : null
+        );
+        let control = null;
+        if (field.key === 'llmProvider' || field.key === 'llmModel') {
+          control = renderModelSelect(field);
+        } else if (field.key === 'llmReasoningEffort') {
+          const efforts = effortOptions();
+          control = h('select', {
+            className: 'epcp-select',
+            value: String(value == null ? '' : value),
+            onChange: (event) => setField(field.key, event.target.value)
+          }, efforts.map((option) => h('option', { key: option.value, value: option.value }, option.label)));
+        } else if (field.type === 'boolean') {
+          const on = String(value) === 'true' || value === true;
+          control = h('label', { className: 'epcp-row' },
+            h('input', { type: 'checkbox', checked: on, onChange: (event) => setField(field.key, event.target.checked) }),
+            h('span', { className: 'epcp-meta' }, on ? '开启' : '关闭')
+          );
+        } else if (field.type === 'select') {
+          control = h('select', {
+            className: 'epcp-select',
+            value: String(value == null ? '' : value),
+            onChange: (event) => setField(field.key, event.target.value)
+          }, (field.options || []).map((option) => h('option', { key: option, value: option }, option)));
+        } else if (field.type === 'json') {
+          control = h('textarea', {
+            className: 'epcp-textarea epcp-mono',
+            style: { minHeight: '170px' },
+            value: String(value == null ? '' : value),
+            onChange: (event) => setField(field.key, event.target.value)
+          });
+        } else {
+          control = h('input', {
+            className: 'epcp-input',
+            type: field.type === 'number' ? 'number' : 'text',
+            value: String(value == null ? '' : value),
+            placeholder: field.placeholder || '',
+            onChange: (event) => setField(field.key, event.target.value)
+          });
+        }
+        return h('div', { className: 'epcp-field', key: field.key },
+          label,
+          control,
+          field.help ? h('p', { className: 'epcp-meta' }, field.help) : null
+        );
+      };
+
+      const GROUP_META = {
+        path: ['连接与位置', '客户端、MCP 地址与数据存放位置。留空表示按默认规则自动探测。'],
+        model: ['模型路由', '选项直接来自 DSH 当前配置的模型目录；提供方与模型都选「跟随默认」时，插件用 DSH 里选中的默认模型。'],
+        rhythm: ['同步与分析节奏', '同步间隔决定多久拉一次新消息，分析间隔决定队列多久消费一次；改完下一轮生效。'],
+        item: ['事项判定阈值', '回看窗口、私聊静默与无活动归档天数，改动立刻影响后续分析。'],
+        report: ['任务清单', '每天生成的工时口径任务条数，以及是否包含周末。'],
+        auto: ['自动追问', '只对固定模板、无敏感词、未超频的同事会话生效；关闭后仍需手动点发送。'],
+        data: ['项目映射与追问模板', 'JSON 数组。项目映射决定代码检索范围；模板决定自动追问能发哪些固定文案。']
+      };
+
+      const card = (group, extra) => {
+        const list = groupFields(group);
+        if (!list.length) return null;
+        const meta = GROUP_META[group] || [group, ''];
+        return h('section', { className: 'epcp-card', key: group },
+          h('div', { className: 'epcp-cardHead' },
+            h('h2', { className: 'epcp-cardTitle' }, meta[0]),
+            groupDirty(group) ? h(Badge, { tone: 'warning' }, '未保存修改') : null
+          ),
+          meta[1] ? h('p', { className: 'epcp-cardDesc' }, meta[1]) : null,
+          list.map(renderField),
+          extra || null
+        );
+      };
 
       return h('div', { className: 'epcp-pageScroll' },
         h('div', { className: 'epcp-pageHead' },
           h('div', null,
             h('h1', { className: 'epcp-pageTitle' }, '设置'),
-            h('p', { className: 'epcp-pageSub' }, '低频配置与诊断。发送安全相关的开关不在这里临时放开。')
+            h('p', { className: 'epcp-pageSub' }, '换一台机器或换一个人用，改这里即可；路径类改动会提示是否要重载插件。')
           )
         ),
-        !config ? h(Skeleton, { rows: 6, label: '正在加载配置…' }) : null,
-        config
+        !cfg ? h(Skeleton, { rows: 6, label: '正在加载配置…' }) : null,
+        cfg
           ? h('div', null,
             h('section', { className: 'epcp-card' },
               h('div', { className: 'epcp-cardHead' },
-                h('h2', { className: 'epcp-cardTitle' }, '运行与连接'),
+                h('h2', { className: 'epcp-cardTitle' }, '运行状态'),
                 h(Badge, { tone: bridge.ok ? 'success' : 'danger' }, bridge.ok ? '客户端已连接' : '客户端未连接'),
                 h(Badge, { tone: llm.available ? 'success' : 'warning' }, llm.available ? '模型可用' : '模型不可用'),
                 h(Badge, { tone: patch.applied === true ? 'success' : 'neutral' }, '发送补丁：' + (patch.message || '未知'))
               ),
-              h('p', { className: 'epcp-cardDesc' }, '只读信息。切换 MCP 端口、同步/扫描频率与发送保护开关需要修改插件配置。'),
               h(DescriptionList, {
                 items: [
-                  { label: 'MCP 端口', value: String(runtime.mcpPort || '—') },
-                  { label: '同步间隔', value: runtime.syncIntervalSec ? runtime.syncIntervalSec + ' 秒' : '—' },
-                  { label: '扫描间隔', value: runtime.scanIntervalSec ? runtime.scanIntervalSec + ' 秒' : '—' },
-                  { label: '模型路由', value: llm.provider ? llm.provider + ' / ' + llm.model + (llm.pinned ? ' · 插件固定' : ' · 跟随默认') : '未选择' },
-                  { label: '每天任务条数', value: String(runtime.perDayTasks || '—') },
-                  { label: '自动追问', value: runtime.autoFollowup ? '开启 · 单会话每日 ≤' + (runtime.autoFollowupDailyLimit || 3) + ' 条' : '关闭' },
-                  { label: '自动发送冷却', value: runtime.autoFollowupCooldownMin ? runtime.autoFollowupCooldownMin + ' 分钟' : '—' },
-                  { label: '本地消息量', value: status ? String(status.msgCount) + ' 条' : '—' },
-                  { label: '最近同步', value: status && status.lastSyncAt ? fmtTime(status.lastSyncAt) : '从未同步' }
+                  { label: '实际数据目录', value: paths.dataDir || '—' },
+                  { label: '实际数据库', value: paths.dbPath || '—' },
+                  { label: '探测到的客户端', value: paths.clientDir || '未找到安装目录' },
+                  { label: '探测到的配置文件', value: paths.settingPath || '未找到 setting_rong.json' },
+                  { label: '模型路由', value: llm.provider ? llm.provider + ' / ' + llm.model + (llm.pinned ? ' · 固定' : ' · 跟随默认') : '跟随 DSH 默认' },
+                  { label: '本地消息量', value: app.status ? String(app.status.msgCount) + ' 条' : '—' },
+                  { label: '最近同步', value: app.status && app.status.lastSyncAt ? fmtTime(app.status.lastSyncAt) : '从未同步' }
                 ]
               })
             ),
+            card('path'),
+            card('model', modelDefaultText()),
+            card('rhythm'),
+            card('item'),
+            card('report'),
+            card('auto'),
+            card('data'),
             h('section', { className: 'epcp-card' },
               h('div', { className: 'epcp-cardHead' },
                 h('h2', { className: 'epcp-cardTitle' }, '自动发送保护：敏感词'),
-                dirty ? h(Badge, { tone: 'warning' }, '未保存修改') : null
+                wordsDirty ? h(Badge, { tone: 'warning' }, '未保存修改') : null
               ),
               h('p', { className: 'epcp-cardDesc' }, '正文命中任一敏感词时，自动追问会转人工确认；这一层保护不能关闭。'),
               h('label', { className: 'epcp-field' },
@@ -4128,81 +4391,37 @@ window.__ModuleLoader__.load({
                   className: 'epcp-textarea',
                   style: { minHeight: '96px' },
                   value: words,
-                  disabled: !loaded,
-                  onChange: (event) => setWords(event.target.value),
-                  placeholder: '配置加载完成后可编辑'
+                  onChange: (event) => setWords(event.target.value)
                 })
               ),
               h('div', { className: 'epcp-actions' },
                 h(Button, {
                   variant: 'primary',
                   icon: 'save',
-                  loading: saveState.saving,
+                  loading: wordState.saving,
                   busyText: '保存中',
-                  disabled: !loaded || !dirty,
-                  onClick: save
+                  disabled: !wordsDirty,
+                  onClick: saveWords
                 }, '保存敏感词'),
-                saveState.message
-                  ? h(InlineAlert, {
-                    tone: saveState.tone === 'success' ? 'success' : saveState.tone === 'error' ? 'error' : 'warning'
-                  }, saveState.message)
-                  : null
+                wordState.message ? h(InlineAlert, { tone: wordState.tone === 'success' ? 'success' : wordState.tone === 'error' ? 'error' : 'warning' }, wordState.message) : null
               )
             ),
             h('section', { className: 'epcp-card' },
-              h('div', { className: 'epcp-cardHead' },
-                h('h2', { className: 'epcp-cardTitle' }, '固定追问模板'),
-                h(Badge, null, '只读')
+              h('div', { className: 'epcp-cardHead' }, h('h2', { className: 'epcp-cardTitle' }, '保存'), h(Badge, null, dirty ? '有未保存修改' : '已同步')),
+              h('div', { className: 'epcp-actions' },
+                h(Button, {
+                  variant: 'primary',
+                  icon: 'save',
+                  loading: saving,
+                  busyText: '保存中',
+                  disabled: !dirty || saving,
+                  onClick: save
+                }, '保存配置'),
+                h(Button, { size: 'md', icon: 'restore', disabled: !dirty || saving, onClick: () => setForm(base) }, '放弃修改')
               ),
-              h('p', { className: 'epcp-cardDesc' }, '自动发送只能命中这些固定文案；修改模板需要在插件配置里调整。'),
-              h('div', { className: 'epcp-tableWrap' },
-                h('table', { className: 'epcp-table' },
-                  h('thead', null,
-                    h('tr', null,
-                      h('th', { scope: 'col' }, '模板'),
-                      h('th', { scope: 'col' }, '匹配词'),
-                      h('th', { scope: 'col' }, '正文')
-                    )
-                  ),
-                  h('tbody', null,
-                    ((config && config.templates) || []).map((template) => h('tr', { key: template.id },
-                      h('td', null, h('div', { className: 'epcp-strong' }, template.name), h('div', { className: 'epcp-mono epcp-meta' }, template.id)),
-                      h('td', { className: 'epcp-meta' }, (template.match || []).join('、')),
-                      h('td', { style: { whiteSpace: 'pre-wrap' } }, template.text)
-                    ))
-                  )
-                )
-              )
-            ),
-            h('section', { className: 'epcp-card' },
-              h('div', { className: 'epcp-cardHead' },
-                h('h2', { className: 'epcp-cardTitle' }, '项目映射'),
-                h(Badge, null, '只读')
-              ),
-              h('p', { className: 'epcp-cardDesc' }, '项目识别决定代码检索范围；这里只读展示，不含本机绝对路径。'),
-              h('div', { className: 'epcp-tableWrap' },
-                h('table', { className: 'epcp-table' },
-                  h('thead', null,
-                    h('tr', null,
-                      h('th', { scope: 'col', style: { width: '140px' } }, '项目'),
-                      h('th', { scope: 'col' }, '别名'),
-                      h('th', { scope: 'col' }, '关键词')
-                    )
-                  ),
-                  h('tbody', null,
-                    ((config && config.projects) || []).map((project) => h('tr', { key: project.id },
-                      h('td', null, h('div', { className: 'epcp-strong' }, project.name), h('div', { className: 'epcp-mono epcp-meta' }, project.id)),
-                      h('td', { className: 'epcp-meta' }, (project.aliases || []).join('、')),
-                      h('td', { className: 'epcp-mono' }, (project.keywords || []).join(' '))
-                    ))
-                  )
-                )
-              )
-            ),
-            h(InlineAlert, {
-              tone: 'info',
-              title: '配置修改方式'
-            }, 'MCP 端口、同步/扫描间隔、自动追问开关与每日上限需要编辑插件的 cordis.patch.yml，然后重启 Harness 会话生效。面板不提供直接改动这些安全参数的入口。')
+              message ? h(InlineAlert, { tone: message.tone === 'success' ? 'success' : message.tone === 'error' ? 'error' : 'warning' }, message.text) : null,
+              h('p', { className: 'epcp-meta' }, '数据目录与数据库路径改完需要重载插件（停用再启用）才会切换；其余项保存后立即生效。')
+            )
           )
           : null
       );
@@ -4824,6 +5043,18 @@ window.__ModuleLoader__.load({
         }
       }, []);
 
+      /** 重新拉取配置：设置页保存后刷新表单与只读诊断。 */
+      const refreshConfig = useCallback(async () => {
+        try {
+          const data = await call('getSettings');
+          setConfig(data);
+          return data;
+        } catch (error) {
+          notify({ tone: 'error', text: '配置刷新失败：' + errorText(error) });
+          return null;
+        }
+      }, [notify]);
+
       // 可变的 app 上下文：子组件通过它调用面板动作；每次渲染刷新字段
       const appRef = useRef(null);
       if (!appRef.current) appRef.current = {};
@@ -4834,6 +5065,7 @@ window.__ModuleLoader__.load({
       app.widthClass = wClass;
       app.notify = notify;
       app.refreshStatus = refreshStatus;
+      app.refreshConfig = refreshConfig;
       app.openDialog = (next) => setDialog(next);
       app.closeDialog = () => setDialog(null);
       app.setDirty = () => {};

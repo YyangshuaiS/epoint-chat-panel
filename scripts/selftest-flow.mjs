@@ -100,7 +100,16 @@ const urlMissing = evidenceRunner.collectEvidence({}, { id: 'huaian', name: '淮
   errors: [],
   menus: ['申请发票']
 });
+const mockCtx = {
+  get: (name) => (name === 'llm' ? {
+    listProviders: () => [{ id: 'mock-provider', name: 'Mock 提供方' }],
+    listModels: async (providerId) => (providerId === 'mock-provider' ? [{ id: 'mock-model', name: 'Mock 模型' }] : []),
+    resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'none', name: 'none' }, { id: 'high', name: 'high' }] } })
+  } : undefined)
+};
+
 const dispatch = createApi({
+  ctx: mockCtx,
   config, store, bridge, syncer,
   digest: {}, items, todo, report: {}, caseRunner, sender, llm,
   patchStatus: async () => ({}), logger
@@ -226,7 +235,29 @@ check('完成状态', completed.status, 'done');
 const attention = await api('attention', { days: 3 });
 check('关注摘要可用', Array.isArray(attention), true);
 
-console.log('\\n共 ' + failures + ' 项失败');
+// ---- 配置项：读取与保存（换机器的主要入口）----
+const settings = await api('getSettings', {});
+check('设置返回字段元数据', Array.isArray(settings.fields) && settings.fields.length > 20, true);
+check('设置返回当前值', typeof settings.values.historyWeakHours, 'number');
+check('设置返回生效路径', typeof settings.paths.dbPath, 'string');
+
+const saved = await api('updateConfig', { values: { privateUnreadDelayMin: 20, evilField: 1 } });
+check('合法配置写入成功', saved.applied.privateUnreadDelayMin, 20);
+check('配置对象已更新', config.privateUnreadDelayMin, 20);
+check('白名单外字段被忽略', saved.applied.evilField, undefined);
+const after = await api('getSettings', {});
+check('再次读取拿到新值', after.values.privateUnreadDelayMin, 20);
+
+const catalog = await api('llmCatalog', {});
+check('模型目录返回提供方', catalog.groups.length, 1);
+check('模型目录返回模型 id', catalog.groups[0].models[0].id, 'mock-model');
+check('模型目录带推理档位', catalog.groups[0].models[0].efforts.length, 2);
+
+const rejected = await dispatch({ op: 'updateConfig', args: { values: { mcpPort: 'abc' } } });
+check('非法数字被拒绝', Boolean(rejected.data && rejected.data.ok), false);
+
+console.log('共 ' + failures + ' 项失败');
+
 store.close();
 rmSync(dir, { recursive: true, force: true });
 process.exit(failures ? 1 : 0);

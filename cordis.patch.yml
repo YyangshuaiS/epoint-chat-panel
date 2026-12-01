@@ -1,14 +1,35 @@
 - insert:
     - id: epoint-chat-panel
       name: '@local/epoint-chat-panel'
+      # 所有项都可以在面板「设置」页里改（写入本地库 settings.runtimeConfig，
+      # 优先级高于本文件）；这里只是部署默认值，换机器时可以不改。
       config:
+        # ---- 连接与位置（换人/换机器主要看这一段）----
+        # 通讯客户端安装目录（含 resources/app.asar）；留空按常见位置自动探测
+        # clientDir: 'C:/Users/you/AppData/Local/Programs/EpointMsg'
+        # 客户端配置文件 setting_rong.json（MCP 令牌来源）；留空自动探测
+        # settingPath: 'C:/Users/you/AppData/Roaming/EpointMsg/setting_rong.json'
+        mcpHost: 127.0.0.1
         mcpPort: 9527
-        syncIntervalSec: 60
-        scanIntervalSec: 300
-        autoFollowup: true
-        autoFollowupDailyLimit: 3
+        # 插件数据目录（panel.db/日志/导出）；留空 = <DSH_HOME>/epoint-chat-panel
+        # dataDir: 'D:/epoint-panel'
+        # 消息数据库文件；留空 = <数据目录>/panel.db
+        # dbPath: 'D:/epoint-panel/panel.db'
+
+        # ---- 模型路由（都留空则跟随 DSH 当前选择的默认模型）----
         llmProvider: deepseek-account
         llmModel: deepseek-flash
         llmReasoningEffort: low
+
+        # ---- 同步与分析节奏（秒）----
+        syncIntervalSec: 60
+        analysisIntervalSec: 120
+
+        # ---- 任务清单 ----
         perDayTasks: 5
         keepWeekend: false
+
+        # ---- 自动追问 ----
+        autoFollowup: true
+        autoFollowupDailyLimit: 3
+        autoFollowupCooldownMin: 30

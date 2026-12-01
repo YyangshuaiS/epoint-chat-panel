@@ -15,21 +15,33 @@ export function dshHome() {
   return join(home, '.dsh');
 }
 
-/** 插件自有数据目录。 */
-export function dataDir() {
+/**
+ * 插件自有数据目录。
+ * @param {string} [configured] 配置项 dataDir；空则用 <DSH_HOME>/epoint-chat-panel
+ */
+export function dataDir(configured) {
+  const custom = String(configured || '').trim();
+  if (custom) return custom;
   return join(dshHome(), 'epoint-chat-panel');
 }
 
-/** SQLite 数据库路径。 */
-export function dbPath() {
+/**
+ * SQLite 数据库路径。
+ * @param {string} [configured] 配置项 dbPath；以 .db 结尾视为文件，否则视为目录
+ * @param {string} [configuredDataDir] 配置项 dataDir
+ */
+export function dbPath(configured, configuredDataDir) {
+  const custom = String(configured || '').trim();
+  if (custom) return /\.db$/i.test(custom) ? custom : join(custom, 'panel.db');
   if (process.env.EPOINT_CHAT_PANEL_DB) return process.env.EPOINT_CHAT_PANEL_DB;
-  return join(dataDir(), 'panel.db');
+  return join(dataDir(configuredDataDir), 'panel.db');
 }
 
 /** 客户端候选安装目录（不同版本/用户安装位置不同）。 */
 export function clientCandidates() {
   const local = process.env.LOCALAPPDATA || '';
   const list = [
+    process.env.EPOINT_MSG_DIR || '',
     local ? join(local, 'Programs', 'EpointMsg') : '',
     'C:/Program Files/EpointMsg',
     'C:/Program Files (x86)/EpointMsg',

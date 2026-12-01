@@ -5,7 +5,7 @@
  * 以及把面板需要的操作通过同源 HTTP 路由暴露给浏览器端（client.js）。
  * 不渲染任何 UI。
  */
-import { resolveConfig } from './src/config.js';
+import { resolveConfig, applyConfigPatch } from './src/config.js';
 import { dbPath, detectClientDir, detectSettingPath, dataDir } from './src/paths.js';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -24,7 +24,7 @@ import { createApi, createPatchStatus } from './src/api/routes.js';
 const API_PATH = '/epoint-chat-panel/api';
 const DEFAULT_EVENT_LIMIT = 5;
 
-function createLogger() {
+function createLogger(dir) {
   const prefix = '[epoint-chat-panel]';
   const write = (level, args) => {
     const text = args
@@ -44,7 +44,7 @@ function createLogger() {
     const method = level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'log';
     console[method](prefix, text);
     try {
-      appendFileSync(join(dataDir(), 'plugin.log'), `${line}\n`);
+      appendFileSync(join(dir || dataDir(), 'plugin.log'), `${line}\n`);
     } catch {
       /* 日志失败不能影响主流程 */
     }
@@ -57,8 +57,8 @@ function createLogger() {
 }
 
 /** 兼容不同宿主的 logger（有 ctx.logger 就优先用）。 */
-function loggerOf(ctx) {
-  const fallback = createLogger();
+function loggerOf(ctx, dir) {
+  const fallback = createLogger(dir);
   const host = ctx && typeof ctx.get === 'function' ? ctx.get('logger') : undefined;
   if (!host || typeof host.info !== 'function') return fallback;
   return {
@@ -112,11 +112,11 @@ export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig);
   let logger;
   try {
-    mkdirSync(dataDir(), { recursive: true });
+    mkdirSync(dataDir(config.dataDir), { recursive: true });
   } catch {
     /* 目录创建失败时退化到 console */
   }
-  logger = loggerOf(ctx);
+  logger = loggerOf(ctx, dataDir(config.dataDir));
   logger.info('插件开始加载');
 
   // 配置里的敏感词若已由面板保存过，优先用库里的
@@ -154,8 +154,22 @@ export function apply(ctx, rawConfig) {
     if (state.disposed) throw new Error('插件已卸载');
     if (ready) return ready;
     ready = (async () => {
-      const store = await openStore(dbPath());
+      const store = await openStore(dbPath(config.dbPath, config.dataDir));
       state.store = store;
+
+      // 面板保存过的运行配置（路径/模型/间隔/阈值/项目/模板）覆盖默认值
+      const savedRuntime = store.get("SELECT value FROM settings WHERE key = 'runtimeConfig'");
+      if (savedRuntime && savedRuntime.value) {
+        try {
+          const parsed = JSON.parse(savedRuntime.value);
+          const outcome = applyConfigPatch(config, parsed || {});
+          const keys = Object.keys(outcome.applied || {});
+          if (keys.length) logger.info(`已应用面板保存的运行配置：${keys.join('、')}`);
+          if (outcome.errors && outcome.errors.length) logger.warn(`运行配置部分无效：${outcome.errors.join('；')}`);
+        } catch (error) {
+          logger.warn(`运行配置解析失败，使用默认值：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
 
       // 敏感词覆盖
       const saved = store.get("SELECT value FROM settings WHERE key = 'sensitiveWords'");
@@ -193,11 +207,8 @@ export function apply(ctx, rawConfig) {
 
       const bridge = new McpBridge(config, resolvePaths);
       state.bridge = bridge;
-      const llm = new LlmHelper(ctx, logger, {
-        provider: config.llmProvider,
-        model: config.llmModel,
-        reasoningEffort: config.llmReasoningEffort
-      });
+      // 传配置引用：面板改了模型路由，下一次调用立即生效
+      const llm = new LlmHelper(ctx, logger, { config });
       state.llm = llm;
       const syncer = new Syncer({
         bridge,
@@ -225,6 +236,7 @@ export function apply(ctx, rawConfig) {
 
       const patchStatus = createPatchStatus(config);
       state.dispatch = createApi({
+        ctx,
         config,
         store,
         bridge,
@@ -319,29 +331,33 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  // ---- 定时器：增量同步 + 待办扫描 ----
+  // ---- 定时器：增量同步 + 待办扫描（每轮重读配置，改完间隔立即生效） ----
   ctx.effect(() => {
     let stopped = false;
-    let syncTimer = null;
-    let scanTimer = null;
+    const timers = new Set();
 
-    const startSync = () => {
-      syncTimer = setInterval(() => {
+    const later = (fn, delayMs) => {
+      const timer = setTimeout(fn, delayMs);
+      if (typeof timer.unref === 'function') timer.unref();
+      timers.add(timer);
+      return timer;
+    };
+
+    /** 递归排期：每次执行完再按当前配置算下一轮等待时长。 */
+    const loop = (label, run, key, minSec) => {
+      const schedule = () => {
         if (stopped) return;
-        ensureReady()
-          .then(async (deps) => {
-            if (deps.syncer.running) return null;
-            const result = await deps.syncer.run({ incremental: true }).catch((error) => {
-              logger.warn(`定时同步失败：${error.message}`);
-              return null;
-            });
-            // 同步落库后再分析，避免扫描读到半截数据
-            if (result && result.added) await drainQueue('同步后队列分析');
-            return result;
-          })
-          .catch((error) => logger.warn(`定时同步初始化失败：${error instanceof Error ? error.message : String(error)}`));
-      }, Math.max(15, Number(config.syncIntervalSec) || 60) * 1000);
-      if (typeof syncTimer.unref === 'function') syncTimer.unref();
+        const sec = Math.max(minSec, Number(config[key]) || minSec);
+        later(tick, sec * 1000);
+      };
+      const tick = () => {
+        if (stopped) return;
+        Promise.resolve()
+          .then(run)
+          .catch((error) => logger.warn(`${label}失败：${error instanceof Error ? error.message : String(error)}`))
+          .finally(schedule);
+      };
+      schedule();
     };
 
     /** 消费未分析队列：轻量、可重入保护，失败只记日志。 */
@@ -364,29 +380,31 @@ export function apply(ctx, rawConfig) {
         .catch((error) => logger.warn(`${reason}失败：${error instanceof Error ? error.message : String(error)}`));
     };
 
-    const startScan = () => {
-      scanTimer = setInterval(() => {
-        if (stopped) return;
-        drainQueue('队列分析');
-      }, Math.max(30, Number(config.analysisIntervalSec) || 120) * 1000);
-      if (typeof scanTimer.unref === 'function') scanTimer.unref();
-    };
+    loop('定时同步', async () => {
+      const deps = await ensureReady();
+      if (deps.syncer.running) return null;
+      const result = await deps.syncer.run({ incremental: true }).catch((error) => {
+        logger.warn(`定时同步失败：${error.message}`);
+        return null;
+      });
+      // 同步落库后再分析，避免扫描读到半截数据
+      if (result && result.added) await drainQueue('同步后队列分析');
+      return result;
+    }, 'syncIntervalSec', 15);
 
-    startSync();
-    startScan();
+    loop('队列分析', () => drainQueue('队列分析'), 'analysisIntervalSec', 30);
+
     // 启动后 10 秒做一次轻量同步，让面板尽快有数据
-    const kickoff = setTimeout(() => {
+    later(() => {
       ensureReady()
         .then((deps) => deps.syncer.run({ incremental: true }))
-        .catch((error) => logger.warn(`首次同步失败：${error instanceof Error ? error.message : String(error)}`));
+        .catch(() => { /* 首次同步失败交给定时器重试 */ });
     }, 10000);
-    if (typeof kickoff.unref === 'function') kickoff.unref();
 
     return () => {
       stopped = true;
-      if (syncTimer) clearInterval(syncTimer);
-      if (scanTimer) clearInterval(scanTimer);
-      clearTimeout(kickoff);
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
       // 先停调度，再关库：避免还在跑的同步/扫描访问已关闭的连接
       state.disposed = true;
       if (state.store) {
@@ -400,7 +418,7 @@ export function apply(ctx, rawConfig) {
   });
 
 
-  logger.info(`已加载（数据目录 ${dataDir()}）`);
+  logger.info(`已加载（数据目录 ${dataDir(config.dataDir)}）`);
 }
 
 /** 注册检索类工具（`chat_send_message` 刻意不注册，避免模型自主发送）。 */

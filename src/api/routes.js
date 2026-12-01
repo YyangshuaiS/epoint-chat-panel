@@ -6,10 +6,12 @@
  */
 import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { detectClientDir, dataDir } from '../paths.js';
+import { detectClientDir, dataDir, dbPath as resolveDbPath, detectSettingPath } from '../paths.js';
+import { CONFIG_FIELDS, configSnapshot, applyConfigPatch } from '../config.js';
 
 export function createApi(deps) {
   const {
+    ctx,
     config,
     store,
     syncer,
@@ -23,6 +25,9 @@ export function createApi(deps) {
     patchStatus,
     logger
   } = deps;
+
+  let catalogCache = null;
+  let catalogAt = 0;
 
   const handlers = {
     async status() {
@@ -94,7 +99,10 @@ export function createApi(deps) {
 
     /** 扫描 = 消费未分析队列（不再重扫全部历史）。 */
     async scanTodos(args) {
-      return todo.scan({ force: Boolean(args && args.force) });
+      return todo.scan({
+        force: Boolean(args && args.force),
+        immediate: Boolean(args && args.immediate)
+      });
     },
 
     async listTodos(args) {
@@ -206,8 +214,30 @@ export function createApi(deps) {
       return sender.listAudit(args || {});
     },
 
+    /** 设置页：可编辑配置项（白名单）+ 只读诊断。 */
     async getSettings() {
+      const client = detectClientDir(config.clientDir);
       return {
+        fields: CONFIG_FIELDS.map((field) => ({
+          key: field.key,
+          group: field.group,
+          label: field.label,
+          type: field.type,
+          options: field.options || null,
+          min: field.min === undefined ? null : field.min,
+          max: field.max === undefined ? null : field.max,
+          placeholder: field.placeholder || '',
+          help: field.help || '',
+          restart: Boolean(field.restart)
+        })),
+        values: configSnapshot(config),
+        paths: {
+          dataDir: dataDir(config.dataDir),
+          dbPath: resolveDbPath(config.dbPath, config.dataDir),
+          clientDir: client ? client.dir : '',
+          settingPath: detectSettingPath(config.settingPath, client ? client.dir : null) || ''
+        },
+        // 兼容旧字段：其它页面仍读 config.templates / projects
         config: publicConfig(config),
         thresholds: {
           historyWeakHours: Number(config.historyWeakHours) || 24,
@@ -216,7 +246,6 @@ export function createApi(deps) {
           privateUnreadDelayMin: Number(config.privateUnreadDelayMin) || 15,
           privateReplyDelayMin: Number(config.privateReplyDelayMin) || 30
         },
-        // 面板只需要项目名称与匹配规则，本机绝对路径不外泄
         projects: (config.projects || []).map((project) => ({
           id: project.id,
           name: project.name,
@@ -276,6 +305,87 @@ export function createApi(deps) {
         Date.now()
       );
       return next;
+    },
+
+    /** 保存运行配置：只认白名单字段，热生效；dataDir/dbPath 需重载插件。 */
+    async updateConfig(args) {
+      const patch = (args && (args.values || args.patch)) || {};
+      // 模型路由要么整对留空（跟随默认），要么成对出现，避免只固定一半而静默失效
+      if ('llmProvider' in patch || 'llmModel' in patch) {
+        const nextProvider = 'llmProvider' in patch ? String(patch.llmProvider || '').trim() : String(config.llmProvider || '').trim();
+        const nextModel = 'llmModel' in patch ? String(patch.llmModel || '').trim() : String(config.llmModel || '').trim();
+        if (nextProvider && !nextModel) {
+          return { ok: false, error: '选了模型提供方就必须选模型；两个都留空表示跟随 DSH 默认模型' };
+        }
+      }
+      const outcome = applyConfigPatch(config, patch);
+      if (outcome.errors.length) {
+        return { ok: false, error: outcome.errors.join('；'), errors: outcome.errors };
+      }
+      const keys = Object.keys(outcome.applied);
+      if (!keys.length) return { ok: true, applied: {}, restart: [], savedAt: Date.now() };
+      store.run(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        'runtimeConfig',
+        JSON.stringify(configSnapshot(config))
+      );
+      store.run(
+        'INSERT INTO audit (id, action, target, payload, result, operator, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        'settings.runtimeConfig',
+        'config',
+        JSON.stringify({ keys }),
+        'ok',
+        'user',
+        Date.now()
+      );
+      logger.info(`运行配置已更新：${keys.join('、')}`);
+      return { ok: true, applied: outcome.applied, restart: outcome.restart, savedAt: Date.now() };
+    },
+
+    /** 读取 DSH 当前可用的提供方与模型（设置页下拉数据源）。 */
+    async llmCatalog(args) {
+      const service = ctx && typeof ctx.get === 'function' ? ctx.get('llm') : undefined;
+      if (!service || typeof service.listProviders !== 'function') {
+        return { ok: false, groups: [], failures: [], default: llm.selection ? llm.selection() : null, error: '当前 profile 没有可用的模型目录' };
+      }
+      const now = Date.now();
+      if (!(args && args.refresh) && catalogCache && now - catalogAt < 60000) return catalogCache;
+      const groups = [];
+      const failures = [];
+      for (const provider of service.listProviders() || []) {
+        try {
+          const models = await service.listModels(provider.id);
+          const entries = [];
+          for (const model of models || []) {
+            let efforts = null;
+            try {
+              const info = typeof service.resolveModelInfo === 'function'
+                ? await service.resolveModelInfo(provider.id, model.id)
+                : null;
+              if (info && info.reasoning && Array.isArray(info.reasoning.efforts) && info.reasoning.efforts.length) {
+                efforts = info.reasoning.efforts.map((effort) => ({ id: effort.id, name: effort.name || effort.id }));
+              }
+            } catch {
+              efforts = null;
+            }
+            entries.push({ id: model.id, name: model.name || model.id, efforts });
+          }
+          groups.push({ id: provider.id, name: provider.name || provider.id, models: entries });
+        } catch (error) {
+          failures.push({ id: provider.id, name: provider.name || provider.id, message: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      const result = {
+        ok: true,
+        groups,
+        failures,
+        default: llm.selection ? llm.selection() : null,
+        fetchedAt: now
+      };
+      catalogCache = result;
+      catalogAt = now;
+      return result;
     },
 
     async patchStatus() {

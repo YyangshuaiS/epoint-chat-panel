@@ -146,7 +146,7 @@ export class ItemEngine {
    * 处理一轮队列。
    * @param {{limit?: number}} options
    */
-  async analyze({ limit = 24 } = {}) {
+  async analyze({ limit = 24, immediate = false } = {}) {
     if (this.running) return { skipped: true, reason: 'already-running' };
     this.running = true;
     const stats = {
@@ -163,12 +163,12 @@ export class ItemEngine {
     };
     try {
       this.applySelfReplies(stats);
-      const rows = this.pickQueue(limit);
+      const rows = this.pickQueue(limit, immediate);
       if (!rows.length) return stats;
 
       const batch = [];
       for (const row of rows) {
-        const entry = this.prepare(row, stats);
+        const entry = this.prepare(row, stats, immediate);
         if (entry) batch.push(entry);
       }
       if (batch.length) await this.decide(batch, stats);
@@ -178,7 +178,7 @@ export class ItemEngine {
     }
   }
 
-  pickQueue(limit) {
+  pickQueue(limit, immediate = false) {
     const now = Date.now();
     return this.store.all(
       `SELECT ma.message_uid AS uid, ma.conversation_id AS conversationId, ma.attempts AS attempts,
@@ -189,16 +189,17 @@ export class ItemEngine {
        FROM message_analysis ma
        JOIN messages m ON m.message_uid = ma.message_uid
        WHERE ma.decision IN ('pending','waiting_retry')
-         AND ma.next_retry_at <= ?
+         AND (ma.next_retry_at <= ? OR (? = 1 AND ma.decision = 'pending'))
        ORDER BY m.sent_time ASC
        LIMIT ?`,
       now,
+      immediate ? 1 : 0,
       Math.min(Math.max(Number(limit) || 24, 1), 80)
     );
   }
 
   /** 规则预判：噪声、时效、抑制、路由都在这里决定，只有要入队的才问模型。 */
-  prepare(row, stats) {
+  prepare(row, stats, immediate = false) {
     const conversation = this.store.get('SELECT * FROM conversations WHERE id = ?', row.conversationId);
     if (!conversation) {
       this.recordDecision(row.uid, { decision: 'noise', responsibility: RESPONSIBILITY.noise, error: '会话不存在' });
@@ -256,8 +257,8 @@ export class ItemEngine {
       return null;
     }
 
-    // 私聊时序：刚收到不打断
-    if (classified.level === RESPONSIBILITY.direct && Number(conversation.conversation_type) === 1) {
+    // 私聊时序：刚收到不打断；手动「分析新消息」属于用户主动要求，立即处理
+    if (!immediate && classified.level === RESPONSIBILITY.direct && Number(conversation.conversation_type) === 1) {
       const delay = privateDelayPassed({ conversation, message, now: Date.now(), config: this.config });
       if (!delay.passed) {
         const nextRetry = message.sentTime + delay.need * 60000;

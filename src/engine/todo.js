@@ -27,8 +27,10 @@ export class TodoEngine {
   /**
    * 扫描一轮：登记未分析消息 → 分析队列 → 过期处理。
    * 接口名保留给面板与定时器，但语义已从"重扫全部历史"改为"消费增量队列"。
+   * immediate=true 表示用户手动触发的「分析新消息」：忽略私聊静默等待（next_retry_at），
+   * 但历史时效闸门照旧，已定性的消息也不会重算。
    */
-  async scan({ force = false } = {}) {
+  async scan({ force = false, immediate = false } = {}) {
     if (this.running) return { skipped: true, reason: 'already-running' };
     this.running = true;
     const runId = randomUUID();
@@ -37,7 +39,7 @@ export class TodoEngine {
     try {
       if (!this.items) throw new Error('事项引擎未装配');
       const enqueued = this.items.enqueue({ limit: force ? 1200 : 400 });
-      const analyzed = await this.items.analyze({ limit: force ? 40 : 24 });
+      const analyzed = await this.items.analyze({ limit: force ? 40 : 24, immediate });
       const expired = this.items.expire();
       this.store.run(
         'INSERT INTO scan_runs (id, started_at, finished_at, candidates, created, errors) VALUES (?, ?, ?, ?, ?, ?)',
