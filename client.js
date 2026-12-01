@@ -273,6 +273,97 @@ window.__ModuleLoader__.load({
       return ref;
     }
 
+    // ---------- 主题守卫：壁纸 / 自定义主题下的可读性兜底 ----------
+    function parseRgb(value) {
+      const match = /rgba?\(([^)]+)\)/.exec(String(value || ''));
+      if (!match) return null;
+      const parts = match[1].split(',').map((item) => parseFloat(item));
+      if (parts.length < 3 || parts.some((item) => Number.isNaN(item))) return null;
+      return { r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1 };
+    }
+    function relativeLuminance(color) {
+      const channel = (value) => {
+        const v = value / 255;
+        return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
+    }
+    function contrastRatio(a, b) {
+      const l1 = relativeLuminance(a);
+      const l2 = relativeLuminance(b);
+      const hi = Math.max(l1, l2);
+      const lo = Math.min(l1, l2);
+      return (hi + 0.05) / (lo + 0.05);
+    }
+    /**
+     * 壁纸插件会把 --dsw-alias-bg-base 置为透明，品牌色也可能被主题改成与底色接近的颜色。
+     * 这里实测一次：底色透明就补不透明底；品牌色与底色对比不足 3:1 就改用前景色做主行动。
+     * 这样不会出现白底白字的按钮，也不会让正文透到壁纸上。
+     */
+    function useThemeGuard(ref) {
+      useEffect(() => {
+        const node = ref.current;
+        if (!node) return undefined;
+        const apply = () => {
+          node.classList.remove('epcp-opaque');
+          ['--epcp-bg', '--epcp-surface', '--epcp-subtle', '--epcp-subtle-strong', '--epcp-border', '--epcp-text-2', '--epcp-text-3'].forEach((name) => {
+            node.style.removeProperty(name);
+          });
+
+          const probe = document.createElement('div');
+          probe.setAttribute('aria-hidden', 'true');
+          probe.style.cssText = 'position:absolute;left:-9999px;top:0;width:1px;height:1px;pointer-events:none;background:var(--dsw-alias-brand-primary,#315efb);color:var(--dsw-alias-bg-layer-2,#ffffff)';
+          node.appendChild(probe);
+          let brand = null;
+          let surface = null;
+          try {
+            const probeStyle = getComputedStyle(probe);
+            brand = parseRgb(probeStyle.backgroundColor);
+            surface = parseRgb(probeStyle.color);
+          } finally {
+            node.removeChild(probe);
+          }
+
+          const pageStyle = getComputedStyle(node);
+          const pageBg = parseRgb(pageStyle.backgroundColor);
+          const textColor = parseRgb(pageStyle.color);
+          const dark = textColor ? relativeLuminance(textColor) > 0.4 : true;
+
+          if (!pageBg || pageBg.a < 0.9) {
+            node.classList.add('epcp-opaque');
+            node.style.setProperty('--epcp-bg', dark ? '#17191c' : '#f4f5f7');
+            node.style.setProperty('--epcp-surface', dark ? '#202327' : '#ffffff');
+            node.style.setProperty('--epcp-subtle', dark ? 'rgba(255,255,255,.06)' : 'rgba(15,23,42,.05)');
+            node.style.setProperty('--epcp-subtle-strong', dark ? 'rgba(255,255,255,.13)' : 'rgba(15,23,42,.09)');
+            node.style.setProperty('--epcp-border', dark ? 'rgba(255,255,255,.16)' : '#d9dee4');
+            node.style.setProperty('--epcp-text-2', dark ? 'rgba(255,255,255,.74)' : '#525b66');
+            node.style.setProperty('--epcp-text-3', dark ? 'rgba(255,255,255,.56)' : '#6c7681');
+          }
+
+          // 主按钮是「品牌底 + 白字」：只有品牌色与白字对比足够才敢用实心主按钮。
+          // 之前拿品牌色和面板底色比，白品牌色在深色底上对比很高，导致误判成可用，最终白底白字。
+          const onBrand = { r: 255, g: 255, b: 255, a: 1 };
+          const brandUsable = Boolean(brand && brand.a > 0.5 && contrastRatio(brand, onBrand) >= 3);
+          node.classList.toggle('epcp-brand-low', !brandUsable);
+        };
+
+        apply();
+        const retry = setTimeout(apply, 1500);
+        let debounce = 0;
+        const observer = new MutationObserver(() => {
+          clearTimeout(debounce);
+          debounce = setTimeout(apply, 300);
+        });
+        observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
+        if (document.body) observer.observe(document.body, { attributes: true, attributeFilter: ['class', 'style'] });
+        return () => {
+          clearTimeout(retry);
+          clearTimeout(debounce);
+          observer.disconnect();
+        };
+      }, [ref]);
+    }
+
     // ---------- 图标（内联 SVG，装饰图标对读屏隐藏） ----------
     const ICON_PATHS = {
       work: 'M4 12h4l2 3h4l2-3h4M6 5h12l2 7v6H4v-6l2-7Z',
@@ -345,6 +436,7 @@ window.__ModuleLoader__.load({
   --epcp-text-3:var(--dsw-alias-label-tertiary,#6c7681);
   --epcp-border:var(--dsw-alias-border-l1,#d9dee4);
   --epcp-brand:var(--dsw-alias-brand-primary,#315efb);
+  --epcp-on-brand:#ffffff;
   --epcp-danger:var(--dsw-alias-state-error-primary,#c9372c);
   --epcp-warning:var(--dsw-alias-state-warn-primary,#b25e09);
   --epcp-success:var(--dsw-alias-state-success-primary,#1f7a33);
@@ -377,7 +469,7 @@ window.__ModuleLoader__.load({
 .epcp-navBtn[aria-current="page"]{background:var(--epcp-brand-soft);color:var(--epcp-brand);font-weight:600}
 .epcp-navBtn .epcp-icon{flex:0 0 auto}
 .epcp-navLabel{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.epcp-navCount{min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--epcp-brand);color:#fff;
+.epcp-navCount{min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--epcp-brand);color:var(--epcp-on-brand);
   font-size:12px;line-height:18px;text-align:center;font-variant-numeric:tabular-nums}
 .epcp-navFoot{margin-top:auto;padding:10px 10px 4px;border-top:1px solid var(--epcp-border);display:flex;flex-direction:column;gap:4px}
 .epcp-navFootText{font-size:12px;line-height:18px;color:var(--epcp-text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -435,7 +527,7 @@ window.__ModuleLoader__.load({
 .epcp-btn:hover:not(:disabled){background:var(--epcp-subtle)}
 .epcp-btn:active:not(:disabled){background:var(--epcp-subtle-strong)}
 .epcp-btn:disabled{opacity:.5;cursor:not-allowed}
-.epcp-btn.is-primary{background:var(--epcp-brand);border-color:var(--epcp-brand);color:#fff;font-weight:500}
+.epcp-btn.is-primary{background:var(--epcp-brand);border-color:var(--epcp-brand);color:var(--epcp-on-brand);font-weight:500}
 .epcp-btn.is-primary:hover:not(:disabled){background:var(--epcp-brand);filter:brightness(.96)}
 .epcp-btn.is-danger{color:var(--epcp-danger);border-color:var(--epcp-border);background:var(--epcp-surface)}
 .epcp-btn.is-danger:hover:not(:disabled){background:var(--epcp-subtle);border-color:var(--epcp-danger)}
@@ -533,7 +625,7 @@ window.__ModuleLoader__.load({
 @keyframes epcpPulse{0%,100%{opacity:.55}50%{opacity:1}}
 .epcp-spinner{display:inline-block;width:14px;height:14px;border-radius:50%;
   border:2px solid var(--epcp-subtle-strong);border-top-color:var(--epcp-brand);animation:epcpSpin .8s linear infinite;flex:0 0 auto}
-.epcp-btn.is-primary .epcp-spinner{border-color:rgba(255,255,255,.4);border-top-color:#fff}
+.epcp-btn.is-primary .epcp-spinner{border-color:currentColor;border-top-color:transparent;opacity:.8}
 @keyframes epcpSpin{to{transform:rotate(360deg)}}
 
 /* 列表项 */
@@ -727,6 +819,32 @@ window.__ModuleLoader__.load({
   .epcp-spinner{animation-duration:2s}
   .epcp-btn,.epcp-item,.epcp-navBtn{transition:none}
 }
+
+/* 运行时兜底：宿主品牌色与底色对比不足时（壁纸/自定义主题），改用前景色做高对比主行动 */
+.epcp-page.epcp-brand-low{
+  --epcp-brand:var(--epcp-text);
+  --epcp-brand-soft:var(--epcp-subtle-strong);
+  --epcp-on-brand:var(--epcp-bg);
+}
+.epcp-page.epcp-brand-low .epcp-btn.is-primary{
+  background:color-mix(in srgb,var(--epcp-text) 18%,transparent);
+  border-color:var(--epcp-text);
+  color:var(--epcp-text);
+  font-weight:600;
+}
+.epcp-page.epcp-brand-low .epcp-btn.is-primary:hover:not(:disabled){background:color-mix(in srgb,var(--epcp-text) 26%,transparent)}
+.epcp-page.epcp-brand-low .epcp-btn.is-primary .epcp-spinner{border-color:currentColor;border-top-color:transparent}
+.epcp-page.epcp-brand-low .epcp-badge.is-brand{background:var(--epcp-subtle-strong);color:var(--epcp-text)}
+.epcp-page.epcp-brand-low .epcp-evidenceLoc{color:var(--epcp-text);text-decoration:underline;text-underline-offset:2px}
+.epcp-page.epcp-brand-low .epcp-item[aria-current="true"]::before{background:var(--epcp-text)}
+.epcp-page.epcp-brand-low .epcp-navBtn[aria-current="page"]{box-shadow:inset 2px 0 0 var(--epcp-text)}
+.epcp-page.epcp-brand-low .epcp-msg.isMine .epcp-msgWho{color:var(--epcp-text);text-decoration:underline;text-underline-offset:3px}
+.epcp-page.epcp-brand-low .epcp-msgMe{color:var(--epcp-text)}
+
+/* 用 aria-pressed 表达筛选选中，不用实心主按钮 */
+.epcp-btn[aria-pressed="true"]{background:var(--epcp-brand-soft);border-color:transparent;color:var(--epcp-brand);font-weight:600}
+.epcp-btn[aria-pressed="true"]:hover:not(:disabled){background:var(--epcp-brand-soft)}
+.epcp-page.epcp-brand-low .epcp-btn[aria-pressed="true"]{background:var(--epcp-subtle-strong);color:var(--epcp-text);box-shadow:inset 0 0 0 1px var(--epcp-border)}
 `;
 
     // ---------- 基础组件 ----------
@@ -752,6 +870,7 @@ window.__ModuleLoader__.load({
         title: props.title,
         'aria-label': props['aria-label'],
         'aria-busy': loading ? 'true' : undefined,
+        'aria-pressed': props.pressed === undefined ? undefined : (props.pressed ? 'true' : 'false'),
         ref: props.buttonRef
       },
         loading ? h(Spinner, { size: props.size === 'sm' ? 12 : 14 }) : (props.icon ? h(Icon, { name: props.icon, size: props.size === 'sm' ? 14 : 16 }) : null),
@@ -1511,7 +1630,7 @@ window.__ModuleLoader__.load({
             RANGE_PRESETS.map((preset) => h(Button, {
               key: preset.key,
               size: 'sm',
-              variant: filter.preset === preset.key ? 'primary' : undefined,
+              pressed: filter.preset === preset.key,
               onClick: () => data.applyPreset(preset.key)
             }, preset.label)),
             h('span', { className: 'epcp-meta' }, '或')
@@ -3691,6 +3810,7 @@ window.__ModuleLoader__.load({
       const pageRef = useRef(null);
       const width = useElementWidth(pageRef);
       const wClass = widthClass(width);
+      useThemeGuard(pageRef);
 
       const [nav, setNav] = useState('work');
       const [workView, setWorkView] = useState('todos');
