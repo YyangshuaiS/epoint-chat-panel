@@ -49,7 +49,7 @@ node scripts/migrate-items.mjs --apply
 13. **工作页只有两层**：左侧事项队列 + 右侧原位办理，没有 Case 页签。`Session` 的 `WorkPage` 只渲染「事项 / 消息」两个视图，办理、草稿、发送都在 `ItemDetail` 内完成。旧组件（`useCaseData`/`CaseWorkspace` 等）仍在文件里但不再挂载。
 14. **发送必须带版本**：`sendDraft` 依次校验目标会话、`basedOnVersion`（`STALE_DRAFT`）、事项版本（`STALE_TODO`）、正文长度（`TOO_LONG`，legacy 也拦截），幂等键是草稿 id + 草稿版本。不要绕过这些校验直接调 `deliver`。
 15. **左侧栏入口用 `sidebar.panellist`**：全局面板行注册 `{ name:'sidebar.panellist', id, order, label }` + 图标组件，行按钮、标签、选中态与固定/取消固定由外壳托管；`sidebar.panellist.actions` 只是「更多」菜单的内容槽，注册进去的入口永远进不了左侧栏列表。
-16. **分类、快捷忽略与任务来源（2026-12-01 补充）**：事项分类只按 `conversations.conversation_type`（1 私聊 / 3 群组），不要再用 responsibility 推导「私聊待回」；列表快捷忽略固定 `scope='todo'`，只关闭当前卡、不抑制会话，撤销会清理该规则；「忽略整个会话」必须走原确认弹窗。任务清单来源由模型返回的 `sourceMessageUids` 经后端白名单校验后反查会话，禁止把当天全部消息挂到每条任务；旧报告没有可靠来源时显示「来源待核对（旧版清单）」。
+16. **分类、快捷忽略与任务来源（2026-12-01 补充）**：事项分类只按 `conversations.conversation_type`（1 私聊 / 3 群组），不要再用 responsibility 推导「私聊待回」；列表快捷忽略固定 `scope='todo'`，只关闭当前卡、不抑制会话，撤销会清理该规则；「忽略整个会话」必须走原确认弹窗。任务清单的标题、内容和条数必须保持原生成逻辑，来源在生成完成后按任务文本与当天消息独立归因，不得把来源字段塞进生成提示词或反向影响任务归纳；旧报告没有可靠来源时显示「来源待核对（旧版清单）」。
 
 ## 目录
 

@@ -24,8 +24,10 @@ store.run(`INSERT INTO messages (message_uid, message_id, conversation_id, sende
   VALUES ('m-group', 2, '3_linyi', 'u_me', '我', 1, '电子件 SQL 已补充附件关联条件', ?)`, sentTime + 1000);
 
 const llm = {
-  async completeJson({ prompt }) {
-    if (!prompt.includes('m-private') || !prompt.includes('m-group')) throw new Error('输入缺少可溯源消息 UID');
+  async completeJson({ system, prompt }) {
+    if (String(system).includes('sourceMessageUids') || prompt.includes('"uid"')) {
+      throw new Error('任务生成逻辑不应引入来源绑定');
+    }
     return [
       { title: '排查样式上传问题', content: '核对页面样式与上传配置，明确下一步需要补充的信息。', sourceMessageUids: ['m-private', 'fake-uid'] },
       { title: '完善电子件查询', content: '补充电子件 SQL 的附件关联条件，并反馈给项目组继续验证。', sourceMessageUids: ['m-group'] }
@@ -43,9 +45,11 @@ function check(name, actual, expected) {
 
 const generated = await report.generate({ from: day, to: day, perDay: 2, includeWeekend: true });
 check('每天生成两条任务', generated.items.length, 2);
+check('任务名称保持原生成逻辑', generated.items[0].title, '排查样式上传问题');
+check('工作内容保持原生成逻辑', generated.items[0].content, '核对页面样式与上传配置，明确下一步需要补充的信息。');
 check('私聊任务显示具体联系人', generated.items[0].sourceLabel, '私聊 · 黄钦');
 check('群组任务显示具体群名', generated.items[1].sourceLabel, '群组 · 临沂档案沟通群');
-check('伪造 UID 不进入来源', (generated.items[0].sources || []).length, 1);
+check('模型额外来源字段不参与归因', (generated.items[0].sources || []).length, 1);
 check('私聊来源结构完整', generated.items[0].sources[0], { conversationId: '1_huang', conversationType: 1, title: '黄钦', label: '私聊 · 黄钦' });
 check('按天数据与条目来源一致', generated.days[day][1].sourceLabel, '群组 · 临沂档案沟通群');
 const stored = store.get('SELECT source_msg_uids AS sources FROM task_items WHERE report_id = ? AND seq = 1', generated.id);

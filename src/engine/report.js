@@ -16,9 +16,7 @@ const REPORT_SYSTEM = `你是开发者的工时填报助手。给你某一天我
 - 只使用我实际发出或参与的内容，不推测、不编造项目编号、人名、报错
 - 按重要程度排序，第一条是当天主线
 - 如果当天消息很少，可以少于目标条数，不要凑数
-- 每条任务必须给出来源消息 sourceMessageUids，只能选择输入 myMessages 中真实存在的 uid，不得编造
-输出 JSON 数组，每项字段：title、content、sourceMessageUids。
-sourceMessageUids 是字符串数组；任务合并了多个会话时，把对应会话的真实 uid 都列出。
+输出 JSON 数组，每项字段：title、content。
 不要输出 JSON 以外的任何内容。`;
 
 export class ReportEngine {
@@ -123,7 +121,8 @@ export class ReportEngine {
     const contextMessages = [];
     for (const convId of conversationIds.slice(0, 40)) {
       const list = this.store.all(
-        `SELECT content_text AS text, sent_time AS sentTime, direction, sender_name AS senderName
+        `SELECT message_uid AS uid, conversation_id AS convId, content_text AS text,
+                sent_time AS sentTime, direction, sender_name AS senderName
          FROM messages WHERE conversation_id = ? AND sent_time >= ? AND sent_time < ?
          ORDER BY sent_time ASC LIMIT 60`,
         convId,
@@ -135,13 +134,28 @@ export class ReportEngine {
 
     if (!rows.length) return [];
 
+    const conversationMeta = new Map();
+    for (const row of rows) {
+      if (!conversationMeta.has(row.convId)) {
+        conversationMeta.set(row.convId, {
+          title: row.convTitle || '',
+          type: Number(row.convType || 1)
+        });
+      }
+    }
+    // 来源归因使用当天全部上下文消息，但不把这些字段送进生成提示词。
+    const sourceByUid = new Map();
+    for (const row of contextMessages) {
+      const meta = conversationMeta.get(row.convId) || {};
+      sourceByUid.set(row.uid, { ...row, convTitle: meta.title, convType: meta.type });
+    }
+    for (const row of rows) sourceByUid.set(row.uid, row);
+    const sourceRows = [...sourceByUid.values()];
+
     const payload = {
       date: day,
       conversationCount: conversationIds.length,
       myMessages: rows.map((row) => ({
-        uid: row.uid,
-        convId: row.convId,
-        convType: Number(row.convType || 1),
         conv: row.convTitle || '',
         text: String(row.text || '').slice(0, 240)
       })),
@@ -161,29 +175,28 @@ export class ReportEngine {
       items = fallbackItems(rows, perDay);
     }
 
-    const validUids = new Set(rows.map((row) => String(row.uid || '')).filter(Boolean));
-    const singleConversationSources = conversationIds.length === 1
-      ? normalizeSourceUids(rows.map((row) => row.uid), validUids)
-      : [];
     const cleaned = items
-      .map((item) => {
-        const explicit = normalizeSourceUids(item.sourceMessageUids, validUids);
-        const sources = explicit.length
-          ? explicit
-          : singleConversationSources.length
-            ? singleConversationSources
-            : inferSourceUids(item, rows, validUids);
-        return {
-          title: String(item.title || '').slice(0, 40),
-          content: String(item.content || '').slice(0, 400),
-          sources
-        };
-      })
+      .map((item) => ({
+        title: String(item.title || '').slice(0, 40),
+        content: String(item.content || '').slice(0, 400)
+      }))
       .filter((item) => item.title && item.content);
 
-    // 每条任务只关联自己的真实来源；多会话且模型未给出有效 UID 时宁可待核对，也不整天乱挂。
     const finalItems = cleaned.length ? mergeToRange(cleaned, perDay) : fallbackItems(rows, perDay);
-    return finalItems.map((item) => ({ ...item, sources: normalizeSourceUids(item.sources, validUids) }));
+    const validUids = new Set(sourceRows.map((row) => String(row.uid || '')).filter(Boolean));
+    const singleConversationSources = conversationIds.length === 1
+      ? normalizeSourceUids(sourceRows.map((row) => row.uid), validUids)
+      : [];
+    // 任务生成完全沿用原逻辑；来源在生成后独立归因，不影响标题、内容和条数。
+    return finalItems.map((item) => {
+      const explicit = normalizeSourceUids(item.sources, validUids);
+      const sources = explicit.length
+        ? explicit
+        : singleConversationSources.length
+          ? singleConversationSources
+          : inferSourceUids(item, sourceRows, validUids);
+      return { ...item, sources: normalizeSourceUids(sources, validUids) };
+    });
   }
 
   nextVersion(fromDate, toDate) {
@@ -340,7 +353,7 @@ export class ReportEngine {
   }
 }
 
-/** 只接受字符串 UID；可选 validSet 用来拒绝模型编造的 ID。 */
+/** 只接受字符串 UID；可选 validSet 用来拒绝当天不存在的消息 ID。 */
 function normalizeSourceUids(values, validSet) {
   const result = [];
   const seen = new Set();
@@ -354,11 +367,64 @@ function normalizeSourceUids(values, validSet) {
   return result;
 }
 
-/** 多会话时只在标题/正文明确提到会话名的情况下做确定性兜底。 */
+/** 常见连接词不参与来源匹配，避免任务和无关会话因“处理/问题”等词误关联。 */
+const SOURCE_STOP_BIGRAMS = new Set([
+  '一个', '这个', '那个', '我们', '你们', '他们', '可以', '需要', '已经', '还是', '没有', '不是',
+  '就是', '进行', '以及', '因为', '所以', '如果', '但是', '然后', '问题', '处理', '相关', '目前',
+  '现在', '可能', '应该', '不能', '不会', '通过', '使用', '查看', '确认', '一下', '什么', '怎么',
+  '时候', '这边', '那边', '还有', '并且', '同时', '继续', '跟进', '沟通', '反馈'
+]);
+
+function sourceTokens(text) {
+  const value = String(text || '').toLowerCase();
+  const tokens = new Set();
+  for (const word of value.match(/[a-z0-9][a-z0-9_./-]{1,}/g) || []) tokens.add(word);
+  for (const run of value.match(/[\u4e00-\u9fff]+/g) || []) {
+    const chars = Array.from(run);
+    for (let i = 0; i < chars.length - 1; i += 1) {
+      const bigram = chars[i] + chars[i + 1];
+      if (!SOURCE_STOP_BIGRAMS.has(bigram)) tokens.add(bigram);
+    }
+  }
+  return tokens;
+}
+
+/**
+ * 生成完成后按文本证据给任务挂来源；模型返回的任何来源字段都不参与。
+ * 标题词权重更高；多个会话都达到相关阈值时并列展示。
+ */
 function inferSourceUids(item, rows, validSet) {
-  const text = `${String(item.title || '')} ${String(item.content || '')}`;
-  const matches = rows.filter((row) => row.convTitle && text.includes(String(row.convTitle)));
-  return normalizeSourceUids(matches.map((row) => row.uid), validSet);
+  const fullText = `${String(item.title || '')} ${String(item.content || '')}`;
+  const titleTokens = sourceTokens(item.title);
+  const allTokens = sourceTokens(fullText);
+  if (!allTokens.size) return [];
+  const scored = [];
+  for (const row of rows) {
+    const uid = String(row.uid || '');
+    if (!uid || (validSet && !validSet.has(uid))) continue;
+    const rowTokens = sourceTokens(row.text);
+    if (!rowTokens.size) continue;
+    let overlap = 0;
+    for (const token of rowTokens) {
+      if (!allTokens.has(token)) continue;
+      overlap += /[a-z0-9]/.test(token) ? 2 : 1;
+    }
+    // 单个通用中文词不足以证明来源；英文/编号词本身更有辨识度。
+    if (overlap < 2) continue;
+    let score = overlap / Math.sqrt(allTokens.size * rowTokens.size);
+    let titleOverlap = 0;
+    for (const token of rowTokens) if (titleTokens.has(token)) titleOverlap += 1;
+    if (titleOverlap) score += Math.min(0.12, titleOverlap * 0.04);
+    if (row.convTitle && fullText.includes(String(row.convTitle))) score += 0.3;
+    if (score >= 0.06) scored.push({ uid, score });
+  }
+  if (!scored.length) return [];
+  const best = scored.reduce((max, row) => Math.max(max, row.score), 0);
+  const cutoff = Math.max(0.06, best * 0.52);
+  return normalizeSourceUids(
+    scored.filter((row) => row.score >= cutoff).sort((a, b) => b.score - a.score).map((row) => row.uid),
+    validSet
+  );
 }
 
 function mergeSourceUids(items) {

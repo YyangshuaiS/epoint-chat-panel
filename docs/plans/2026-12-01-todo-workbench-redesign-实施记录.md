@@ -124,14 +124,14 @@ node scripts/migrate-items.mjs --json     # 机器可读预览
 |---|---|---|
 | 私聊带回的状态没有作用，判断逻辑也不对 | 删除卡片上的「私聊待回 / @我 / 可能相关」展示，分类只读真实会话类型；队列增加「全部 / 私聊 / 群组」筛选 | `client.js` `ItemQueue` / `useWorkbench`；`src/engine/todo.js` `list` |
 | 列表上要能直接忽略 | 卡片右侧常驻「忽略」，只忽略当前事项，不屏蔽会话；队列内保留可撤销提示，撤销会恢复事项并清理规则 | `client.js` `dismissItem` / `undoDismissal`；`src/engine/todo.js` `restore` / `deleteSuppression` |
-| 任务表格要能看来源 | 任务表增加「来源」列；模型返回真实 `sourceMessageUids`，后端校验后反查联系人/群名；Excel/CSV/Markdown 同步带来源 | `src/engine/report.js`；`client.js` `ReportPage` |
+| 任务表格要能看来源 | 任务表增加「来源」列；任务生成提示词、标题、内容和条数保持原逻辑，生成后按文本证据独立归因并反查联系人/群名；Excel/CSV/Markdown 同步带来源 | `src/engine/report.js`；`client.js` `ReportPage` |
 
 补充语义：
 
 - `scope='todo'` 只匹配当前 `todoId`；消息入队不传 todoId，因此不会拦截该会话以后的新事项。
 - 「忽略整个会话」仍使用确认弹窗并显式传 `scope='conversation'`，与快捷忽略分开。
 - 忽略规则页对单事项记录显示「事项标题 · 会话名」，不再直接显示 UUID；从规则页撤销会恢复对应事项。
-- 多会话任务如果模型未给出有效消息依据，来源显示「来源待核对」，不把当天所有会话都算作来源。
+- 来源只做展示，不反向影响任务归纳；多会话任务证据不足时显示「来源待核对」，不把当天所有会话都算作来源。
 
 ## 3. 验证
 
@@ -140,7 +140,7 @@ node scripts/migrate-items.mjs --json     # 机器可读预览
 ```bash
 node scripts/selftest-items.mjs   # 聚合、免打扰矩阵、时效、状态机、分类与快捷忽略
 node scripts/selftest-flow.mjs    # API 全链路、版本保护、发送语义
-node scripts/selftest-report.mjs  # 任务清单来源绑定与 Excel/CSV/Markdown 导出
+node scripts/selftest-report.mjs  # 任务清单来源归因与 Excel/CSV/Markdown 导出
 node scripts/migrate-items.mjs    # 迁移预览（--apply 才写库）
 ```
 
@@ -153,7 +153,8 @@ node scripts/migrate-items.mjs    # 迁移预览（--apply 才写库）
 - 迟到 8 天的消息只记过期；7 天无活动自动过期且可恢复、不写抑制；
 - 面板发送后事项进入 `waiting`，对方回复唤醒同一事项；
 - 旧草稿版本、事项版本变化时拒绝发送，显式确认后才允许；
-- 超长正文要求二次确认，四段式标题不会进入 IM 正文。
+- 超长正文要求二次确认，四段式标题不会进入 IM 正文；
+- 任务清单生成提示词不包含来源字段，任务标题和内容保持模型原生成结果；来源归因不影响任务条数。
 
 前端另做了渲染冒烟（stub React hooks）：Panel 空数据、完整事项（含草稿/证据/回执）、队列、关注摘要均可渲染，无未定义引用。
 
@@ -166,7 +167,7 @@ node --check src/engine/report.js
 node --check src/engine/rules.js
 node scripts/selftest-items.mjs   # 45 项通过
 node scripts/selftest-flow.mjs    # 24 项通过
-node scripts/selftest-report.mjs  # 15 项通过（来源绑定、旧版兼容与导出）
+node scripts/selftest-report.mjs  # 17 项通过（生成逻辑隔离、来源归因、旧版兼容与导出）
 ```
 
 尚未完成：Host 侧进程未重启，真实面板里的新筛选、卡片按钮和来源列需要在下次刷新/重载后目视走查；本轮没有向任何真实联系人或群发送消息。

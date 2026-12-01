@@ -4,7 +4,7 @@
 
 **Goal:** 在不改变事项生成与发送安全策略的前提下，让队列按私聊/群组筛选、支持仅当前事项的快捷忽略与撤销，并在任务清单及导出中展示真实会话来源。
 
-**Architecture:** 分类只读取 conversations.conversation_type，不再把 responsibility 映射成“私聊待回”。快捷忽略沿用现有 dismissed 状态与 scope=todo 规则，但修正事项级规则匹配并在恢复时清理规则；高级“忽略整个会话”仍保留在确认弹窗。任务清单让模型返回当天真实 sourceMessageUids，后端仅从白名单消息反查会话并生成 sources/sourceLabel，旧报告也可按已存消息关系展示来源，不新增数据库结构。
+**Architecture:** 分类只读取 conversations.conversation_type，不再把 responsibility 映射成“私聊待回”。快捷忽略沿用现有 dismissed 状态与 scope=todo 规则，但修正事项级规则匹配并在恢复时清理规则；高级“忽略整个会话”仍保留在确认弹窗。任务清单的生成提示词、任务标题、内容和条数保持原逻辑；来源只在生成完成后，按任务文本与当天消息的文本证据独立归因，再反查会话展示，不新增数据库结构。
 
 **Tech Stack:** Node.js 22、node:sqlite、浏览器 React（client.js 手写 h()，无 JSX）、现有 selftest 脚本。
 
@@ -16,7 +16,7 @@
 
 - **采用：状态与分类分离。** 保留待处理/等待/稍后等工作状态，新增全部/私聊/群组筛选；卡片与详情只显示会话类型。相比仅替换标签文字，可真正分类查看；相比把私聊/群组做成一级页面，不破坏现有工作流。
 - **采用：当前事项快捷忽略＋撤销。** 一键只忽略当前事项，不屏蔽会话；撤销恢复事项并删除对应单事项规则。高级会话级抑制继续要求弹窗确认。
-- **采用：真实消息溯源。** 模型只能选择输入中的消息 UID，后端校验并反查会话。无有效来源且当天有多个会话时显示“来源待核对”，不把当天所有会话冒充为任务来源。
+- **采用：生成后独立溯源。** 不向生成模型索要来源，也不让来源影响任务归纳；任务生成结束后再按标题/内容与当天消息匹配，反查联系人或群名。证据不足时显示“来源待核对”，不把当天所有会话冒充为任务来源。
 
 ### Task 1: 用失败测试固定后端语义
 
@@ -26,7 +26,7 @@
 
 **Step 1:** 在事项自检中新增独立群会话，验证 scope=todo 忽略后同群新请求仍能建卡，restore 后事项为 open 且单事项规则被删除；验证 list({conversationType}) 只返回对应类型。
 
-**Step 2:** 新建任务清单自检，使用临时库、两个会话和 mock LLM。模型返回一条私聊任务与一条群组任务及其 sourceMessageUids，断言 generate/get/days 的 sources、sourceLabel 正确，伪造 UID 不会进入来源，Excel/CSV 包含“来源”列。
+**Step 2:** 新建任务清单自检，使用临时库、两个会话和 mock LLM。确认生成提示词不包含来源字段，模型返回的任务标题/内容原样保留；断言生成后的 sources、sourceLabel 正确，模型额外返回的来源字段不参与归因，Excel/CSV 包含“来源”列。
 
 **Step 3:** 运行 `node scripts/selftest-items.mjs` 与 `node scripts/selftest-report.mjs`，确认新增断言在旧实现上失败，原有断言保持通过。
 
@@ -44,17 +44,17 @@
 
 **Step 4:** 重跑事项自检，确认快捷忽略、撤销、分类筛选和原状态机全部通过。
 
-### Task 3: 为任务清单绑定真实来源
+### Task 3: 为任务清单增加独立来源展示
 
 **Files:**
 - Modify: `src/engine/report.js`
 - Test: `scripts/selftest-report.mjs`
 
-**Step 1:** REPORT_SYSTEM 要求每项输出 title/content/sourceMessageUids；payload 的我的消息携带 uid、convId、convType、conv，模型只能引用输入 UID。
+**Step 1:** REPORT_SYSTEM 和生成 payload 保持原样，不加入 sourceMessageUids、uid 等来源字段；任务标题、内容与条数继续由原生成逻辑决定。
 
-**Step 2:** 清洗结果时过滤无效 UID；单会话可确定性回填，多会话无有效 UID 时保留空来源并显示“来源待核对”。fallbackItems 按各自会话绑定 UID，mergeToRange 合并任务时合并去重来源。
+**Step 2:** 生成完成后单独做来源归因：用标题（高权重）和内容与当天消息做词项匹配，过滤通用连接词，证据不足则保留空来源并显示“来源待核对”。单会话可确定性回填；fallbackItems 按各自会话绑定 UID，mergeToRange 合并任务时合并去重来源。
 
-**Step 3:** generate 不再丢失 generateDay 返回的 sources；get 将 source_msg_uids 反查为唯一的 sources=[{conversationId,conversationType,title,label}] 与 sourceLabel，items 和 days 共用同一装饰结果。
+**Step 3:** generate 保存逐任务来源；get 将 source_msg_uids 反查为唯一的 sources=[{conversationId,conversationType,title,label}] 与 sourceLabel，items 和 days 共用同一装饰结果。
 
 **Step 4:** Excel/CSV 增加“来源”列，Markdown 每项追加来源，JSON 自然携带 sources/sourceLabel。
 
