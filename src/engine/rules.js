@@ -48,6 +48,45 @@ const SUPPLEMENT_PATTERNS = [
 /** 指派给我的措辞（群聊里没 @ 也可能是明确交给我）。 */
 const ASSIGN_PATTERNS = [/由你(负责|处理|看|跟进)/, /你来(处理|看|跟进|弄)/, /交给你/, /麻烦你/, /请你/];
 
+/**
+ * 解决确认信号（2026-12-03 设计文档第 9.2 节）。
+ *
+ * 对方的确认往往很短（"好了""解决了，谢谢"），普通群里不 @我 时会被路由判为
+ * 无需处理，模型根本看不到——这是"事项已解决却仍积压"的根因。
+ * 命中且同会话有活跃事项时，强制送模型做 merge/resolved 判定。
+ */
+const RESOLUTION_PATTERNS = [
+  /好了[!！。~～s]*$/, /^好了/, /解决了/, /解决啦/, /可以了/, /没问题了/, /没问题啦/,
+  /搞定了/, /搞定啦/, /已(?:处理|修复|解决)/, /已(?:经)?好了/, /正常了/, /恢复了/,
+  /能用了/, /能用了/, /不报错了/, /没有?问题了/, /谢谢(?:啦|了)?[!！。~～s]*$/,
+  /^(?:ok|okay|收到了|好的)[!！。~～s]*$/i
+];
+
+/** 否定表达：出现这些就不是"已解决"，避免"还是不行""没解决"被误判。 */
+const RESOLUTION_NEGATIVE_PATTERNS = [
+  /还没(?:好|解决|行)/, /没(?:有)?解决/, /还是不行/, /还是(?:有|报)错/, /仍然(?:不行|报错)/,
+  /依然(?:不行|报错)/, /依然存在/, /仍然存在/, /又出现/, /也不行/, /没用/, /不好使/, /不生效/,
+  /解决不了/, /没修好/, /没处理好/
+];
+
+/**
+ * 是否是"问题已解决"的确认信号。
+ *
+ * 只认"整段就是一句确认"的短消息：确认语后面若还跟着新的问题/诉求
+ * （"好了，另外我想问下…"）说明对话在继续，不能当收尾信号。
+ * 纯图片/文件消息返回 false（看不出语义）。
+ */
+export function isResolutionSignal(text) {
+  const value = String(text || '').trim();
+  if (!value || value.length > 40) return false;
+  if (RESOLUTION_NEGATIVE_PATTERNS.some((pattern) => pattern.test(value))) return false;
+  if (!RESOLUTION_PATTERNS.some((pattern) => pattern.test(value))) return false;
+  // 确认语之外还夹带新诉求（疑问/请求/指派）就不是收尾
+  if (/[?？]/.test(value)) return false;
+  if (hasRequestContext(value)) return false;
+  return true;
+}
+
 const NOISE_PATTERNS = [
   /^\[群通知\]/, /^\[群公告\]/, /^\[通知\]/, /^\[撤回/, /^\[语音/, /^\[表情\]$/, /^\[名片\]/,
   /^\[合并转发\]/, /^\[文件\]/, /^\[图片\]$/, /^\[视频/

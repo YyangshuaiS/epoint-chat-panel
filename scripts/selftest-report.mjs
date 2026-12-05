@@ -52,6 +52,19 @@ check('任务生成使用无推理档', generationCalls[0].reasoningEffort, 'non
 check('任务生成有足够输出预算', generationCalls[0].maxTokens >= 16000, true);
 check('任务名称保持原生成逻辑', generated.items[0].title, '排查样式上传问题');
 check('工作内容保持原生成逻辑', generated.items[0].content, '核对页面样式与上传配置，明确下一步需要补充的信息。');
+const sys = String(generationCalls[0].system);
+check('提示词要求工作日报口径', sys.includes('工作日报'), true);
+check('提示词禁止对话式叙述', sys.includes('禁止对话式叙述'), true);
+check('提示词禁止出现人称', sys.includes('不出现人称'), true);
+check('提示词给出正反示例', sys.includes('不合格：') && sys.includes('合格：'), true);
+const payloadText = generationCalls[0].prompt;
+check('素材不带对方姓名', payloadText.includes('黄钦'), false);
+check('素材上下文不用人名标记', payloadText.includes('"who"'), true);
+
+// 条数不足时不再凑数合并（历史上会把几条标题缝进同一段正文）
+const many = await report.generate({ from: day, to: day, perDay: 1, includeWeekend: true });
+check('超出上限只截断不拼标题', many.items.length, 2);
+check('截断后正文不含其它任务标题拼接', many.items.some((item) => item.content.includes('；完善电子件查询')), false);
 check('私聊任务显示具体联系人', generated.items[0].sourceLabel, '私聊 · 黄钦');
 check('群组任务显示具体群名', generated.items[1].sourceLabel, '群组 · 临沂档案沟通群');
 check('模型额外来源字段不参与归因', (generated.items[0].sources || []).length, 1);

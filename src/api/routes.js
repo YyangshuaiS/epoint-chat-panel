@@ -8,6 +8,9 @@ import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { detectClientDir, dataDir, dbPath as resolveDbPath, detectSettingPath } from '../paths.js';
 import { CONFIG_FIELDS, configSnapshot, applyConfigPatch } from '../config.js';
+import { searchCode } from '../case/code-search.js';
+import { layeredRoots } from '../case/runner.js';
+import { resolveProjectByPeople, memberListOf } from '../engine/project-people.js';
 
 export function createApi(deps) {
   const {
@@ -21,6 +24,7 @@ export function createApi(deps) {
     report,
     caseRunner,
     sender,
+    investigator,
     llm,
     patchStatus,
     logger
@@ -95,6 +99,22 @@ export function createApi(deps) {
 
     async exportReport(args) {
       return report.export(String(args.reportId || ''), String(args.format || 'excel'), dataDir());
+    },
+
+    /** 排查结论清单：某区间已得出结论的排查（面板"结论导出"数据源）。 */
+    async listConclusions(args) {
+      const to = String((args && args.to) || '');
+      const from = String((args && args.from) || to || '');
+      return report.conclusionsOf(from, to || from);
+    },
+
+    /** 导出排查结论明细（json / excel / csv / markdown）。 */
+    async exportConclusions(args) {
+      return report.exportConclusions({
+        from: String((args && args.from) || ''),
+        to: String((args && args.to) || (args && args.from) || ''),
+        format: String((args && args.format) || 'markdown')
+      }, dataDir());
     },
 
     /** 扫描 = 消费未分析队列（不再重扫全部历史）。 */
@@ -210,6 +230,45 @@ export function createApi(deps) {
       return sender.autoFollowup(args || {});
     },
 
+    /** 排查闭环：开始（或 reset=true 重新开始）多轮排查。 */
+    async startInvestigation(args) {
+      if (!investigator) throw new Error('排查引擎未装配');
+      return investigator.start(String(args.todoId || ''), { reset: Boolean(args && args.reset) });
+    },
+
+    /** 排查闭环：人工中止，保留轮次记录。 */
+    async stopInvestigation(args) {
+      if (!investigator) throw new Error('排查引擎未装配');
+      return investigator.stop(String(args.todoId || ''));
+    },
+
+    /** 解决复核：根据会话近期消息判断事项是否已被对方确认解决。 */
+    async reviewResolution(args) {
+      if (!investigator) throw new Error('排查引擎未装配');
+      return investigator.reviewResolution(String(args.todoId || ''));
+    },
+
+    /** 批量解决复核：清存量（面板"一键清存量"入口，定时器也走这个方法）。 */
+    async reviewResolutions(args) {
+      if (!investigator) throw new Error('排查引擎未装配');
+      return investigator.reviewResolutions({
+        limit: Number((args && args.limit) || 10),
+        force: Boolean(args && args.force)
+      });
+    },
+
+    /** 清除"疑似已解决"标记：用户判定还没解决。 */
+    async clearSuspectedResolved(args) {
+      if (!investigator) throw new Error('排查引擎未装配');
+      return investigator.clearSuspected(String(args.todoId || ''));
+    },
+
+    /** 排查等待超时巡检：只加提醒事件，不关闭事项。 */
+    async checkInvestTimeout() {
+      if (!investigator) throw new Error('排查引擎未装配');
+      return investigator.checkAwaitingTimeout();
+    },
+
     async listAudit(args) {
       return sender.listAudit(args || {});
     },
@@ -246,12 +305,9 @@ export function createApi(deps) {
           privateUnreadDelayMin: Number(config.privateUnreadDelayMin) || 15,
           privateReplyDelayMin: Number(config.privateReplyDelayMin) || 30
         },
-        projects: (config.projects || []).map((project) => ({
-          id: project.id,
-          name: project.name,
-          aliases: project.aliases,
-          keywords: project.keywords
-        })),
+        projects: publicProjects(config),
+        /** 设置页「人员与项目」卡片：项目 ↔ 人员的结构化绑定，可直接增删改。 */
+        memberBindings: memberBindingsOf(config),
         templates: config.followupTemplates,
         sensitiveWords: config.sensitiveWords
       };
@@ -324,6 +380,18 @@ export function createApi(deps) {
       }
       const keys = Object.keys(outcome.applied);
       if (!keys.length) return { ok: true, applied: {}, restart: [], savedAt: Date.now() };
+      // 项目映射（含 members）改了：和「人员与项目」卡片保存一样，立刻重算存量事项归属，
+      // 否则两条改法行为不一致，用户会看到"改了配置但老卡没动"。
+      let reassigned = 0;
+      if (outcome.applied.projects && items && typeof items.backfillProjectByPeople === 'function') {
+        try {
+          const backfill = items.backfillProjectByPeople();
+          reassigned = Number(backfill.updated) || 0;
+          if (reassigned) logger.info(`项目映射已更新，重算 ${reassigned} 个事项的项目归属`);
+        } catch (error) {
+          logger.warn(`项目映射更新后回填失败：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
       store.run(
         'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
         'runtimeConfig',
@@ -340,7 +408,7 @@ export function createApi(deps) {
         Date.now()
       );
       logger.info(`运行配置已更新：${keys.join('、')}`);
-      return { ok: true, applied: outcome.applied, restart: outcome.restart, savedAt: Date.now() };
+      return { ok: true, applied: outcome.applied, restart: outcome.restart, reassigned, savedAt: Date.now() };
     },
 
     /** 读取 DSH 当前可用的提供方与模型（设置页下拉数据源）。 */
@@ -386,6 +454,110 @@ export function createApi(deps) {
       catalogCache = result;
       catalogAt = now;
       return result;
+    },
+
+    /**
+     * 办理时直接在对应项目的代码里排查：项目层可写、省版/产品层只读，返回 文件:行号 命中。
+     *
+     * projectId 优先；没传时依次用 todoId 已记录的项目、conversationId 的人员归属、第一个项目兜底。
+     */
+    async codeSearch(args) {
+      const projects = config.projects || [];
+      const pattern = String((args && args.pattern) || '').trim();
+      if (!pattern) throw new Error('检索关键字不能为空');
+      const requested = String((args && (args.projectId || args.project)) || '').trim();
+      let project = requested
+        ? projects.find((entry) => entry.id === requested || entry.name === requested) || null
+        : null;
+      if (!project && args && args.todoId) {
+        const row = store.get('SELECT project_id, project_source FROM todos WHERE id = ?', String(args.todoId));
+        if (row && row.project_id) project = projects.find((entry) => entry.id === row.project_id) || null;
+      }
+      if (!project && args && args.conversationId) {
+        const conversation = store.get('SELECT * FROM conversations WHERE id = ?', String(args.conversationId));
+        if (conversation) {
+          const people = resolveProjectByPeople({ projects, conversation, message: null, store });
+          if (people) project = people.project;
+        }
+      }
+      if (!project) project = projects[0] || null;
+      if (!project) throw new Error('还没有配置任何项目：请到设置里填写项目映射（含代码仓库路径）');
+      const roots = layeredRoots(project);
+      if (!roots.length) throw new Error('项目「' + project.name + '」没有配置代码路径');
+      const limit = Math.min(Math.max(Number((args && args.limit) || 20), 1), 80);
+      const result = searchCode(roots, { pattern, limit });
+      return {
+        project: { id: project.id, name: project.name },
+        roots,
+        hits: result.hits.map((hit) => ({
+          layer: hit.layer,
+          writable: Boolean(hit.writable),
+          relative: hit.relative,
+          file: hit.file,
+          line: hit.line,
+          text: hit.text
+        })),
+        scanned: result.scanned,
+        truncated: Boolean(result.truncated)
+      };
+    },
+
+    /**
+     * 保存「项目 ↔ 人员」绑定（设置页表单提交整份列表）。
+     *
+     * 写回 projects[].members（与 JSON 编辑是同一份数据），持久化到 settings.runtimeConfig，
+     * 记一条审计，并立即按新配置重算存量事项的项目归属（新消息本来就会按新配置判定）。
+     */
+    async saveMemberBindings(args) {
+      const projects = config.projects || [];
+      const input = Array.isArray(args && args.bindings) ? args.bindings : [];
+      if (input.length > 500) throw new Error('人员绑定最多 500 条');
+      const grouped = new Map();
+      for (const project of projects) grouped.set(project.id, []);
+      const seen = new Set();
+      for (const entry of input) {
+        const projectId = String((entry && entry.projectId) || '').trim();
+        if (!projectId) throw new Error('每条绑定都要指定项目');
+        if (!grouped.has(projectId)) throw new Error('未知项目：' + projectId);
+        const userId = String((entry && entry.userId) || '').trim();
+        const name = String((entry && (entry.name || entry.label)) || '').trim();
+        if (!userId && !name) throw new Error('人员不能为空：请填姓名或 userId');
+        const aliases = Array.isArray(entry && entry.aliases)
+          ? entry.aliases.map((alias) => String(alias || '').trim()).filter(Boolean).slice(0, 5)
+          : [];
+        const key = projectId + '|' + String(userId || name).toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        // 只有姓名时就写成字符串，保持 projects JSON 可读；带 userId/别名时用对象
+        grouped.get(projectId).push(!userId && !aliases.length ? name : { userId, name: name || userId, aliases });
+      }
+      for (const project of projects) project.members = grouped.get(project.id) || [];
+      store.run(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        'runtimeConfig',
+        JSON.stringify(configSnapshot(config))
+      );
+      store.run(
+        'INSERT INTO audit (id, action, target, payload, result, operator, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        'settings.projectMembers',
+        'config',
+        JSON.stringify({ count: input.length, projects: [...grouped.keys()] }),
+        'ok',
+        'user',
+        Date.now()
+      );
+      let backfill = { scanned: 0, updated: 0 };
+      if (items && typeof items.backfillProjectByPeople === 'function') {
+        try {
+          backfill = items.backfillProjectByPeople();
+        } catch (error) {
+          logger.warn(`保存人员绑定后回填失败：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      const saved = memberBindingsOf(config);
+      logger.info(`人员绑定已保存：${saved.length} 条（重算 ${Number(backfill.updated) || 0} 个事项）`);
+      return { count: saved.length, backfill, bindings: saved };
     },
 
     async patchStatus() {
@@ -465,13 +637,39 @@ function publicConfig(config) {
     autoFollowupCooldownMin: config.autoFollowupCooldownMin,
     perDayTasks: config.perDayTasks,
     keepWeekend: config.keepWeekend,
-    projects: (config.projects || []).map((project) => ({
-      id: project.id,
-      name: project.name,
-      aliases: project.aliases,
-      keywords: project.keywords
-    }))
+    projects: publicProjects(config)
   };
+}
+
+/** 结构化的人员绑定列表（设置页表单数据源）：一个成员一行。 */
+function memberBindingsOf(config) {
+  const out = [];
+  for (const project of config.projects || []) {
+    for (const member of memberListOf(project)) {
+      out.push({
+        projectId: project.id,
+        projectName: project.name,
+        userId: member.userId || '',
+        name: member.name || '',
+        label: member.label || member.name || member.userId || '',
+        aliases: Array.isArray(member.aliases) ? member.aliases : []
+      });
+    }
+  }
+  return out;
+}
+
+/** 面板用的项目摘要：带上 members，前端才能说明「按人员归属」是谁。 */
+function publicProjects(config) {
+  return (config.projects || []).map((project) => ({
+    id: project.id,
+    name: project.name,
+    aliases: project.aliases,
+    keywords: project.keywords,
+    members: (project.members || []).map((member) => (typeof member === 'string'
+      ? member
+      : (member && (member.name || member.userId)) || '')).filter(Boolean)
+  }));
 }
 
 /** 补丁状态检测：看客户端 mcp-tools.js 里是否已包含 send_message。 */

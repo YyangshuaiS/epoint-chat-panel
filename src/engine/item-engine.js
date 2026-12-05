@@ -21,9 +21,10 @@ import {
   matchSuppression,
   isNoiseMessage,
   looksLikeSupplement,
+  isResolutionSignal,
   RESPONSIBILITY
 } from './rules.js';
-import { matchProject } from '../config.js';
+import { resolveProjectForMessage, resolveProjectByPeople } from './project-people.js';
 
 export const GENERATOR_VERSION = 'items-v3';
 
@@ -35,8 +36,9 @@ const ITEM_SYSTEM = `你是开发者的工作助理，正在判断即时通讯�
 2. 同一件事的补充截图、报错、复现步骤、对方追问都属于原事项，用 merge。
 3. 只有出现可区分的新责任主题（不同项目/标段、不同模块且无上下文承接）才用 new。
 4. 如果候选事项已经覆盖这条消息，必须 merge 并给出该事项 id；禁止编造 id。
-5. 消息明显表示"已解决/已处理完"时用 resolved，并给出事项 id。
+5. 消息明显表示"已解决/已处理完"时用 resolved，并给出事项 id。对方说"好了""解决了""可以了""没问题了""搞定""已修复"这类短确认，只要指向某个候选事项，就用 resolved；但"还是不行""没解决""又报错"是否定表达，不是 resolved。
 6. 不确定时优先 merge 或 no_action，不要为了多建卡而拆事项。
+7. 若输入里 projectLocked 为 true，说明这条消息已按「配置的人员」归属到项目，project 必须原样沿用，禁止改成别的项目或给空字符串。
 
 输出 JSON 数组，每个输入 index 一项，字段：
 - index: 输入里的 index（整数，必须唯一，一项输入一项决策）
@@ -60,6 +62,8 @@ export class ItemEngine {
     this.logger = logger;
     this.syncer = syncer;
     this.running = false;
+    /** 会话成员键缓存：批量分析时同一会话只扫一次消息。 */
+    this.memberCache = new Map();
   }
 
   // ---------------------------------------------------------------- 队列登记
@@ -232,10 +236,19 @@ export class ItemEngine {
       return null;
     }
 
+    // 项目归属：项目配置的人员优先（配置即事实），其次文本关键词；模型只在两者都没命中时补充判断
+    const resolved = resolveProjectForMessage({
+      projects: this.config.projects,
+      conversation,
+      message,
+      store: this.store,
+      cache: this.memberCache,
+      byMember: this.config.projectByMember !== false
+    });
     const context = {
       myUserId: this.syncer ? this.syncer.myUserId() : '',
       selfNames: this.selfNames(),
-      project: matchProject(this.config.projects, `${conversation.title} ${message.text}`),
+      project: resolved ? resolved.project : null,
       laterMessages: this.laterMessages(message),
       now: Date.now()
     };
@@ -306,6 +319,17 @@ export class ItemEngine {
       };
     }
 
+    // 解决确认信号（2026-12-03 P1）：对方说"好了/解决了"往往很短，群里不 @我 时会被
+    // 路由判为无需处理而漏判。有活跃事项时强制送模型做 merge/resolved 判定。
+    if (!route.toQueue && classified.level !== RESPONSIBILITY.noise && activeItems.length && isResolutionSignal(message.text)) {
+      route = {
+        toQueue: true,
+        toAttention: false,
+        priority: 'low',
+        reason: '疑似问题已解决的确认消息，交给模型判断是否收尾'
+      };
+    }
+
     if (!route.toQueue) {
       this.recordDecision(row.uid, {
         decision: route.toAttention ? 'attention' : 'no_action',
@@ -323,6 +347,9 @@ export class ItemEngine {
       classified,
       route,
       project: context.project,
+      projectSource: resolved ? resolved.source : '',
+      projectMember: resolved ? String(resolved.memberLabel || '') : '',
+      projectDetail: resolved ? String(resolved.detail || '') : '',
       candidates: activeItems,
       contextMessages: this.contextMessages(conversation.id, message.sentTime)
     };
@@ -375,6 +402,10 @@ export class ItemEngine {
       responsibilityReason: entry.classified.reason,
       unresponded: entry.classified.unresponded,
       project: entry.project ? entry.project.name : '',
+      projectLocked: entry.projectSource === 'member',
+      projectDetail: entry.projectSource === 'member'
+        ? `${entry.project.id}（按人员 ${entry.projectMember || entry.projectDetail}）`
+        : entry.project ? `${entry.project.id}（${entry.projectDetail || 'text'}）` : '',
       candidates: entry.candidates.map((item) => ({
         id: item.id,
         title: item.title,
@@ -566,16 +597,20 @@ export class ItemEngine {
     const topicKey = `a:${message.uid}:${requestIndex}`;
     const id = randomUUID();
     const now = Date.now();
-    const projectId = String(result.project || (entry.project ? entry.project.id : '') || '');
+    // 人员归属的项目是配置事实，模型不得覆盖；否则才用模型给的项目，再退回文本匹配
+    const lockedProjectId = entry.projectSource === 'member' && entry.project ? entry.project.id : '';
+    const projectId = lockedProjectId || String(result.project || (entry.project ? entry.project.id : '') || '');
+    const projectSource = lockedProjectId ? 'member' : String(result.project || '').trim() ? 'model' : entry.project ? 'text' : '';
+    const projectMember = lockedProjectId ? String(entry.projectMember || '') : '';
     try {
       this.store.run(
         `INSERT INTO todos (id, conversation_id, title, summary, project_id, category, priority, status, ask,
            confidence, source_msg_uids, created_at, updated_at, due_at,
            topic_key, responsibility, first_source_at, last_activity_at, needs_action_since,
            snoozed_until, expired_at, analysis_status, version, notification_status,
-           last_message_uid, anchor_message_uid, request_index)
+           last_message_uid, anchor_message_uid, request_index, project_source, project_member)
          VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, NULL,
-           ?, ?, ?, ?, ?, 0, 0, 'idle', 1, ?, ?, ?, ?)`,
+           ?, ?, ?, ?, ?, 0, 0, 'idle', 1, ?, ?, ?, ?, ?, ?)`,
         id,
         conversation.id,
         String(result.title || message.text || '待处理事项').slice(0, 60),
@@ -596,7 +631,9 @@ export class ItemEngine {
         Number(conversation.notification_status || 0) ? 1 : 0,
         message.uid,
         message.uid,
-        requestIndex
+        requestIndex,
+        projectSource,
+        projectMember
       );
     } catch (error) {
       const text = error instanceof Error ? error.message : String(error);
@@ -617,7 +654,10 @@ export class ItemEngine {
       responsibility: entry.classified.level,
       quiet: entry.classified.quiet,
       degraded: Boolean(options.degraded),
-      generatorVersion: GENERATOR_VERSION
+      generatorVersion: GENERATOR_VERSION,
+      project: projectId,
+      projectSource,
+      projectMember
     });
     return { id, merged: false };
   }
@@ -636,15 +676,36 @@ export class ItemEngine {
       patch.expired_at = 0;
     }
     if (!Number(todo.needs_action_since)) patch.needs_action_since = Number(message.sentTime) || now;
-    if (!todo.project_id && result.project) patch.project_id = String(result.project);
+    // 人员归属是配置事实：可以把文本/模型判错的项目纠正过来；已经是按人员归属的不再覆盖
+    const lockedProject = entry.projectSource === 'member' && entry.project ? entry.project : null;
+    if (lockedProject) {
+      if (todo.project_id !== lockedProject.id && String(todo.project_source || '') !== 'member') {
+        patch.project_id = lockedProject.id;
+        patch.project_source = 'member';
+        patch.project_member = String(entry.projectMember || '');
+      }
+    } else if (!todo.project_id && result.project) {
+      patch.project_id = String(result.project);
+      patch.project_source = 'model';
+    }
     this.updateTodo(todo.id, patch);
     this.linkMessage(todo.id, message.uid, 'supplement', message.sentTime);
     this.linkContextMessages(todo.id, entry, message);
     this.addEvent(todo.id, 'updated', {
       messageUid: message.uid,
       relation: 'supplement',
-      confidence: Number(result.confidence || 0.5)
+      confidence: Number(result.confidence || 0.5),
+      project: patch.project_id || todo.project_id || '',
+      projectSource: patch.project_source || String(todo.project_source || '')
     });
+    // 排查闭环钩子：对方在"等待回复"期间发来的消息，防抖后自动续轮
+    if (this.investigator && Number(message.direction) !== 1) {
+      try {
+        this.investigator.scheduleReplyCheck(todo.id, message);
+      } catch (error) {
+        this.logger.warn(`排查续轮调度失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     return todo.id;
   }
 
@@ -661,6 +722,14 @@ export class ItemEngine {
       messageUid: message.uid,
       summary: String(result.summary || '').slice(0, 200)
     });
+    // 排查闭环钩子：事项已解决，排查会话同步收尾
+    if (this.investigator) {
+      try {
+        this.investigator.concludeByResolution(todo.id, String(result.summary || ''));
+      } catch (error) {
+        this.logger.warn(`排查收尾失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
 
   /** 直接改字段的小工具：status / needs_action_since 等状态迁移统一走这里。 */
@@ -698,6 +767,59 @@ export class ItemEngine {
       if (Number(context.sent_time) > anchorTime) continue;
       this.linkMessage(todoId, uid, 'context', context.sent_time, { preserveExisting: true });
     }
+  }
+
+  /**
+   * 按人员配置纠正存量事项的项目归属（幂等）。
+   *
+   * 用户刚给项目配好 members 时，历史事项的项目还是按文本/模型判的；
+   * 这里只处理活跃事项，人员能判定就改成 member 归属并留一条事件，
+   * 不动 version（避免无谓地让已有草稿失效），也不动 updated_at（不改变列表排序）。
+   */
+  backfillProjectByPeople({ limit = 500 } = {}) {
+    if (this.config.projectByMember === false) return { scanned: 0, updated: 0 };
+    const rows = this.store.all(
+      `SELECT id, conversation_id, project_id, project_source, project_member FROM todos
+       WHERE merged_into IS NULL AND status IN ('open','waiting','snoozed','expired')
+       ORDER BY COALESCE(last_activity_at, updated_at, created_at) DESC LIMIT ?`,
+      Math.min(Math.max(Number(limit) || 500, 1), 2000)
+    );
+    let scanned = 0;
+    let updated = 0;
+    for (const row of rows) {
+      const conversation = this.store.get('SELECT * FROM conversations WHERE id = ?', row.conversation_id);
+      if (!conversation) continue;
+      scanned += 1;
+      const people = resolveProjectByPeople({
+        projects: this.config.projects,
+        conversation,
+        message: null,
+        store: this.store,
+        cache: this.memberCache
+      });
+      if (!people) continue;
+      const nextMember = String(people.memberLabel || '');
+      const same = row.project_id === people.project.id
+        && String(row.project_source || '') === 'member'
+        && String(row.project_member || '') === nextMember;
+      if (same) continue;
+      this.store.run(
+        'UPDATE todos SET project_id = ?, project_source = ?, project_member = ? WHERE id = ?',
+        people.project.id,
+        'member',
+        nextMember,
+        row.id
+      );
+      this.addEvent(row.id, 'project.reassigned', {
+        from: row.project_id || '',
+        fromSource: String(row.project_source || ''),
+        to: people.project.id,
+        member: nextMember,
+        detail: people.detail || ''
+      });
+      updated += 1;
+    }
+    return { scanned, updated };
   }
 
   /** 旧事项缺少上下文时，按最后一条消息向前补 12 条；幂等，可安全重复执行。 */

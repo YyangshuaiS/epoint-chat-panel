@@ -393,6 +393,8 @@ window.__ModuleLoader__.load({
       filter: 'M4 6h16M7 12h10M10 18h4',
       bell: 'M12 4a5 5 0 0 0-5 5v4l-2 3h14l-2-3V9a5 5 0 0 0-5-5ZM10 19a2 2 0 0 0 4 0',
       shield: 'M12 3l7 3v5.5c0 4.2-2.9 7.6-7 9-4.1-1.4-7-4.8-7-9V6l7-3Z',
+      bolt: 'M13 2L4.5 13.5H11L9.5 22 19 10h-6.5L13 2Z',
+      edit: 'M4 20h4L19 9l-4-4L4 16v4ZM13.5 6.5l4 4',
       dot: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z'
     };
     function Icon(props) {
@@ -877,6 +879,28 @@ window.__ModuleLoader__.load({
 .epcp-evidenceItem:hover{background:var(--epcp-subtle)}
 .epcp-evidenceItem:focus-visible{outline:2px solid var(--epcp-brand);outline-offset:2px}
 .epcp-receipt{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+/* 排查时间线：轮次卡片逐条淡入，进行中的轮次呼吸提示 */
+.epcp-investTurn{position:relative;padding-left:14px;border-left:2px solid var(--epcp-border);
+  animation:epcpTurnIn .28s ease-out both}
+.epcp-investTurn.is-concluded{border-left-color:var(--epcp-success)}
+.epcp-investTurn.is-need{border-left-color:var(--epcp-warning)}
+.epcp-investTurn.is-live{border-left-color:var(--epcp-brand)}
+.epcp-investTurn::before{content:'';position:absolute;left:-5px;top:8px;width:8px;height:8px;border-radius:50%;
+  background:var(--epcp-border)}
+.epcp-investTurn.is-concluded::before{background:var(--epcp-success)}
+.epcp-investTurn.is-need::before{background:var(--epcp-warning)}
+.epcp-investTurn.is-live::before{background:var(--epcp-brand);animation:epcpPulse 1.4s ease-in-out infinite}
+@keyframes epcpTurnIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+@keyframes epcpPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.8)}}
+.epcp-investConclusion{display:flex;flex-direction:column;gap:6px;padding:12px;border-radius:8px;
+  border:1px solid var(--epcp-border);border-left:3px solid var(--epcp-success);background:var(--epcp-subtle);
+  animation:epcpTurnIn .3s ease-out both}
+.epcp-investConclusion .epcp-conclusionLabel{font-size:12px;line-height:18px;color:var(--epcp-text-3);font-weight:600}
+.epcp-investConclusion .epcp-conclusionValue{font-size:13px;line-height:21px;color:var(--epcp-text)}
+@media (prefers-reduced-motion: reduce){
+  .epcp-investTurn,.epcp-investConclusion{animation:none}
+  .epcp-investTurn.is-live::before{animation:none}
+}
 .epcp-w-sm .epcp-msgRow{padding:8px}
 `;
 
@@ -1466,7 +1490,7 @@ window.__ModuleLoader__.load({
       const [selectedId, setSelectedId] = useState('');
       const [detail, setDetail] = useState({ id: '', todo: null, messages: [], events: [], draft: null, loading: false, error: '' });
       const [reply, setReply] = useState({ todoId: '', draftId: '', text: '', base: '', dirty: false, savedAt: 0, stale: false });
-      const [op, setOp] = useState({ analyzing: false, saving: false, sending: false, busyId: '', scanning: false });
+      const [op, setOp] = useState({ analyzing: false, saving: false, sending: false, busyId: '', scanning: false, investigating: false, resolving: false });
       const [receipt, setReceipt] = useState(null);
       const [sendIssue, setSendIssue] = useState(null);
       const [diagOpen, setDiagOpen] = useState(false);
@@ -1530,7 +1554,7 @@ window.__ModuleLoader__.load({
         const accept = detailGuard.current();
         setDetail((prev) => (prev.id === id
           ? Object.assign({}, prev, { loading: true, error: '' })
-          : { id: id, todo: null, messages: [], events: [], draft: null, loading: true, error: '' }));
+          : { id: id, todo: null, messages: [], events: [], draft: null, investigation: null, loading: true, error: '' }));
         try {
           const data = await call('openTodo', { todoId: id });
           if (!accept()) return;
@@ -1541,6 +1565,7 @@ window.__ModuleLoader__.load({
             events: (data && data.events) || [],
             caseId: (data && data.caseId) || '',
             draft: (data && data.draft && !(closedRef.current.todoId === id && closedRef.current.draftId === data.draft.id)) ? data.draft : null,
+            investigation: (data && data.investigation) || null,
             keyMessages: (data && data.keyMessages) || [],
             loading: false,
             error: ''
@@ -1794,6 +1819,140 @@ window.__ModuleLoader__.load({
         }
       }, [loadDetail, loadList, refreshCounts, notify]);
 
+      // ---- 排查闭环（2026-12-03 设计文档第 3 节） ----
+
+      /** 开始（或重新开始）排查：多轮自动排查直到出结论，结论只落面板。 */
+      const startInvestigate = useCallback(async (reset) => {
+        const todo = detailRef.current.todo;
+        if (!todo) return null;
+        setClosedDraft({ todoId: '', draftId: '' });
+        setOp((prev) => Object.assign({}, prev, { investigating: true }));
+        setSendIssue(null);
+        try {
+          const view = await call('startInvestigation', { todoId: todo.id, reset: Boolean(reset) });
+          await loadDetail(todo.id);
+          await loadList(true);
+          await refreshCounts();
+          const status = view ? view.investStatus : '';
+          if (status === 'concluded') notify({ tone: 'success', text: '排查完成：结论已显示在面板，确认后可发送' });
+          else if (status === 'awaiting_reply') notify({ tone: 'info', text: '已自动向对方追问，对方回复后会继续排查' });
+          else if (status === 'pending_send') notify({ tone: 'info', text: '需要补充信息：追问已生成，请在确认后发送' });
+          else if (status === 'stopped') notify({ tone: 'warning', text: '排查已停止，可在详情查看原因或重新排查' });
+          return view;
+        } catch (caught) {
+          notify({ tone: 'error', text: '排查失败：' + errorText(caught) });
+          return null;
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { investigating: false }));
+        }
+      }, [loadDetail, loadList, refreshCounts, notify]);
+
+      /** 人工中止排查：保留轮次记录。 */
+      const stopInvestigate = useCallback(async () => {
+        const todo = detailRef.current.todo;
+        if (!todo) return;
+        try {
+          await call('stopInvestigation', { todoId: todo.id });
+          await loadDetail(todo.id);
+          notify({ tone: 'info', text: '已停止排查，轮次记录保留' });
+        } catch (caught) {
+          notify({ tone: 'error', text: '停止排查失败：' + errorText(caught) });
+        }
+      }, [loadDetail, notify]);
+
+      /** 检查是否已解决：根据会话记录复核，达标自动完成移出队列。 */
+      const checkResolved = useCallback(async () => {
+        const todo = detailRef.current.todo;
+        if (!todo) return null;
+        setOp((prev) => Object.assign({}, prev, { resolving: true }));
+        try {
+          const result = await call('reviewResolution', { todoId: todo.id });
+          await loadDetail(todo.id);
+          await loadList(true);
+          await refreshCounts();
+          if (result && result.resolved && result.auto) notify({ tone: 'success', text: '对方已确认解决，事项自动完成' + (result.summary ? '：' + result.summary : '') });
+          else if (result && result.suspected) notify({ tone: 'warning', text: '疑似已解决（置信度不足），事项保留待确认' });
+          else notify({ tone: 'info', text: result && result.summary ? '尚未解决：' + result.summary : '尚未解决' });
+          return result;
+        } catch (caught) {
+          notify({ tone: 'error', text: '复核失败：' + errorText(caught) });
+          return null;
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { resolving: false }));
+        }
+      }, [loadDetail, loadList, refreshCounts, notify]);
+
+      /** 清除"疑似已解决"标记（用户判定还没解决）。 */
+      const clearSuspected = useCallback(async () => {
+        const todo = detailRef.current.todo;
+        if (!todo) return;
+        try {
+          await call('clearSuspectedResolved', { todoId: todo.id });
+          await loadDetail(todo.id);
+          await loadList(true);
+          notify({ tone: 'info', text: '已标记为还没解决' });
+        } catch (caught) {
+          notify({ tone: 'error', text: '操作失败：' + errorText(caught) });
+        }
+      }, [loadDetail, loadList, notify]);
+
+      /** 批量清存量：扫"会话有新消息的活跃事项"，确认已解决的自动收尾。 */
+      const reviewAllResolutions = useCallback(async () => {
+        setOp((prev) => Object.assign({}, prev, { resolving: true }));
+        try {
+          const result = await call('reviewResolutions', { limit: 20 });
+          await loadList(true);
+          await refreshCounts();
+          if (detailRef.current.id) await loadDetail(detailRef.current.id);
+          const done = (result && result.resolved) || 0;
+          const suspect = (result && result.suspected) || 0;
+          const scanned = (result && result.scanned) || 0;
+          notify({
+            tone: done ? 'success' : 'info',
+            text: scanned
+              ? '已复核 ' + scanned + ' 项：自动完成 ' + done + ' 项' + (suspect ? '，疑似已解决 ' + suspect + ' 项' : '')
+              : '没有需要复核的事项（会话无新消息的事项会自动跳过）'
+          });
+          return result;
+        } catch (caught) {
+          notify({ tone: 'error', text: '批量复核失败：' + errorText(caught) });
+          return null;
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { resolving: false }));
+        }
+      }, [loadDetail, loadList, refreshCounts, notify]);
+
+      /** 追问发送方式快捷开关：与设置页同一配置项，切换即持久化。 */
+      const toggleSendMode = useCallback(async () => {
+        const investigation = detailRef.current.investigation;
+        const next = investigation && investigation.sendMode === 'confirm' ? 'auto' : 'confirm';
+        try {
+          await call('updateConfig', { values: { investFollowupSendMode: next } });
+          await loadDetail(detailRef.current.id);
+          notify({ tone: 'info', text: next === 'auto' ? '追问将自动发送（仅私聊）' : '追问改为需人工确认后发送' });
+        } catch (caught) {
+          notify({ tone: 'error', text: '切换失败：' + errorText(caught) });
+        }
+      }, [loadDetail, notify]);
+
+      /** 重新展开被收起的草稿（结论/追问发送入口）。 */
+      const reopenDraft = useCallback(async () => {
+        const current = detailRef.current;
+        if (!current.todo) return;
+        setClosedDraft({ todoId: '', draftId: '' });
+        await loadDetail(current.id);
+      }, [loadDetail]);
+
+      // 排查进行中（或等待回复）时轮询详情：续轮完成后面板自动出结论
+      useEffect(() => {
+        if (!active) return undefined;
+        const investigation = detail.investigation;
+        const status = investigation ? investigation.investStatus : '';
+        if (!investigation || (status !== 'investigating' && status !== 'awaiting_reply')) return undefined;
+        const timer = setInterval(() => { loadDetail(detail.id); }, 12000);
+        return () => clearInterval(timer);
+      }, [active, detail.id, detail.investigation ? detail.investigation.investStatus : '', loadDetail]);
+
       /** 列表快捷忽略：只关闭当前事项，不创建会话级抑制。 */
       const dismissItem = useCallback(async (todo) => {
         if (!todo || !todo.id) return false;
@@ -1885,6 +2044,9 @@ window.__ModuleLoader__.load({
         timelineOpen: timelineOpen, toggleTimeline: () => setTimelineOpen((value) => !value),
         loadList: loadList, loadDetail: loadDetail, refreshCounts: refreshCounts,
         scan: scan, analyze: analyze, manual: manual, save: save, send: send, statusAction: statusAction,
+        startInvestigate: startInvestigate, stopInvestigate: stopInvestigate,
+        checkResolved: checkResolved, toggleSendMode: toggleSendMode, reopenDraft: reopenDraft,
+        reviewAllResolutions: reviewAllResolutions, clearSuspected: clearSuspected,
         closeDraft: closeDraft,
         dismissTodo: dismissConversation
       };
@@ -2456,6 +2618,14 @@ window.__ModuleLoader__.load({
             h(IconButton, { icon: 'filter', label: '忽略规则（恢复提醒）', onClick: () => app.openDialog({ type: 'suppressions' }) }),
             h(Button, {
               size: 'sm',
+              icon: 'check',
+              loading: wb.op.resolving,
+              busyText: '复核中',
+              onClick: wb.reviewAllResolutions,
+              title: '批量复核：根据聊天记录判断活跃事项是否已被对方确认解决，达标自动完成并移出队列'
+            }, '检查已解决'),
+            h(Button, {
+              size: 'sm',
               icon: 'sync',
               loading: wb.op.scanning,
               busyText: '分析中',
@@ -2550,6 +2720,15 @@ window.__ModuleLoader__.load({
                     h(Badge, { icon: Number(item.conversationType) === 3 ? 'chat' : 'user' }, conversationKindLabel(item)),
                     item.project ? h(Badge, { tone: 'brand' }, projectName(app.projects, item.project)) : null,
                     h(Badge, { tone: status.tone }, status.label),
+                    item.investStatus && item.investStatus !== 'idle'
+                      ? h(Badge, { tone: item.investStatus === 'concluded' ? 'success' : item.investStatus === 'awaiting_reply' ? 'brand' : 'warning' },
+                          item.investStatus === 'investigating' ? '排查中'
+                          : item.investStatus === 'awaiting_reply' ? '等待回复'
+                          : item.investStatus === 'pending_send' ? '待发追问'
+                          : item.investStatus === 'concluded' ? '已有结论'
+                          : '排查停止')
+                      : null,
+                    item.suspectedResolvedAt ? h(Badge, { tone: 'warning' }, '疑似已解决') : null,
                     item.quiet ? h(Badge, { tone: 'warning' }, '免打扰') : null,
                     h('span', { className: 'epcp-meta' }, waitText(item)),
                     item.hasUpdate ? h(Badge, { tone: 'warning' }, '有更新') : null
@@ -2608,6 +2787,112 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /** 排查面板：状态条 + 轮次时间线 + 结论卡。结论只显示在这里，发送由人工决定。 */
+    function InvestigationPanel(props) {
+      const app = props.app;
+      const wb = props.wb;
+      const investigation = wb.detail.investigation;
+      if (!investigation || investigation.investStatus === 'idle') return null;
+      const status = investigation.investStatus;
+      const conclusion = investigation.conclusion;
+      const turns = investigation.turns || [];
+      const busy = wb.op.investigating || wb.op.sending;
+      const hasDraft = Boolean(wb.detail.draft);
+
+      const meta = {
+        investigating: { tone: 'info', label: '排查中', text: '正在检索项目代码并分析聊天记录，完成后自动更新。' },
+        pending_send: { tone: 'warning', label: '需要再次发送信息', text: '排查发现信息不足，追问已生成' + (hasDraft ? '：请在下方确认后发送。' : '：点「重新排查」或「人工起草」展开追问。') },
+        awaiting_reply: { tone: 'info', label: '等待对方回复', text: '追问已发出，对方回复后会自动继续排查，无需人工操作。' },
+        concluded: { tone: 'success', label: '已有结论', text: '排查完成，结论如下；发送与否由你决定。' },
+        stopped: { tone: 'warning', label: '排查已停止', text: '' }
+      }[status] || { tone: 'info', label: status, text: '' };
+      const lastStop = turns.filter((turn) => turn.verdict === 'stopped' || turn.verdict === 'error').slice(-1)[0];
+
+      return h('section', { className: 'epcp-section' },
+        h('div', { className: 'epcp-sectionTitle' },
+          '排查进度',
+          h('span', { className: 'epcp-sectionSub' }, '第 ' + (investigation.round || 0) + ' 轮'),
+          h(Badge, { tone: status === 'concluded' ? 'success' : status === 'stopped' || status === 'pending_send' ? 'warning' : 'brand' }, meta.label),
+          status === 'investigating' || status === 'awaiting_reply'
+            ? h(Button, { size: 'sm', icon: 'close', disabled: busy, onClick: wb.stopInvestigate, title: '人工中止，保留轮次记录' }, '停止排查')
+            : null
+        ),
+        h(InlineAlert, { tone: meta.tone, title: meta.label },
+          status === 'stopped'
+            ? (lastStop ? (lastStop.error || '已停止') + '；可重新排查或人工处理。' : '排查已停止；可重新排查或人工处理。')
+            : meta.text),
+        conclusion && status === 'concluded'
+          ? h('div', { className: 'epcp-investConclusion' },
+              h('div', null,
+                h('div', { className: 'epcp-conclusionLabel' }, '问题定位'),
+                h('div', { className: 'epcp-conclusionValue' }, conclusion.problem || '（未定位）')),
+              conclusion.cause
+                ? h('div', null,
+                    h('div', { className: 'epcp-conclusionLabel' }, '原因'),
+                    h('div', { className: 'epcp-conclusionValue' }, conclusion.cause))
+                : null,
+              h('div', null,
+                h('div', { className: 'epcp-conclusionLabel' }, '解决方案'),
+                h('div', { className: 'epcp-conclusionValue' }, conclusion.solution || '（未给出）')),
+              Array.isArray(conclusion.evidence) && conclusion.evidence.length
+                ? h('div', null,
+                    h('div', { className: 'epcp-conclusionLabel' }, '证据'),
+                    conclusion.evidence.slice(0, 8).map((item, index) =>
+                      h('div', { key: index, className: 'epcp-meta' }, item)))
+                : null,
+              conclusion.confidence !== undefined && conclusion.confidence !== null
+                ? h('div', { className: 'epcp-meta' }, '置信度 ' + Math.round(Number(conclusion.confidence) * 100) + '%')
+                : null,
+              h('div', { className: 'epcp-row' },
+                h(Button, {
+                  size: 'sm',
+                  variant: 'primary',
+                  icon: 'send',
+                  disabled: busy,
+                  onClick: async () => {
+                    if (!hasDraft) await wb.reopenDraft();
+                    app.notify({ tone: 'info', text: '结论回复已展开在下方，编辑后点「发送」' });
+                  },
+                  title: '把结论回复展开到下方编辑区，编辑后人工发送'
+                }, '编辑并发送结论'),
+                h(Button, { size: 'sm', icon: 'check', disabled: busy, onClick: () => wb.statusAction('complete') }, '完成事项'),
+                h(Button, { size: 'sm', icon: 'restore', disabled: busy, onClick: () => wb.startInvestigate(true) }, '重新排查')
+              )
+            )
+          : null,
+        turns.length
+          ? h('div', { className: 'epcp-row', style: { flexDirection: 'column', alignItems: 'stretch', gap: '8px' } },
+              turns.map((turn, index) => {
+                const tone = turn.verdict === 'concluded' ? 'is-concluded'
+                  : turn.verdict === 'need_info' ? 'is-need'
+                  : 'is-stop';
+                const live = status === 'investigating' && index === turns.length - 1;
+                return h('div', {
+                  key: turn.round + '-' + turn.createdAt,
+                  className: 'epcp-investTurn ' + tone + (live ? ' is-live' : '')
+                },
+                  h('div', { className: 'epcp-msgRowHead' },
+                    h('span', { className: 'epcp-meta' },
+                      '第 ' + turn.round + ' 轮 · ' + fmtTime(turn.createdAt)
+                      + (turn.evidenceCount ? ' · 证据 ' + turn.evidenceCount + ' 处' : '')
+                      + (turn.missing && turn.missing.length ? ' · 缺 ' + turn.missing.length + ' 项' : ''))
+                  ),
+                  h('div', { className: 'epcp-msgText' },
+                    turn.verdict === 'concluded' ? '✅ 得出结论'
+                    : turn.verdict === 'need_info' ? '追问：' + (turn.followupText || '（未生成追问）')
+                    : turn.verdict === 'stopped' ? '已停止：' + (turn.error || '达到轮次上限或人工中止')
+                    : turn.verdict === 'error' ? '失败：' + (turn.error || '')
+                    : turn.verdict),
+                  turn.missing && turn.missing.length
+                    ? h('div', { className: 'epcp-meta' }, '仍缺：' + turn.missing.join('、'))
+                    : null
+                );
+              })
+            )
+          : null
+      );
+    }
+
     /** 回复区：默认就是最终 IM 正文，内部诊断不进入这里。 */
     function ReplyPanel(props) {
       const app = props.app;
@@ -2617,7 +2902,7 @@ window.__ModuleLoader__.load({
       const textRef = useRef(null);
       const length = wb.replyLength;
       const over = length > wb.limit;
-      const busy = wb.op.analyzing || wb.op.sending;
+      const busy = wb.op.analyzing || wb.op.sending || wb.op.investigating || wb.op.resolving;
       const target = todo ? todo.conversationTitle || '该会话' : '';
       const issue = wb.sendIssue;
 
@@ -2641,21 +2926,46 @@ window.__ModuleLoader__.load({
       };
 
       if (!draft) {
+        const investigation = wb.detail.investigation;
+        const investStatus = investigation ? investigation.investStatus : 'idle';
+        const sendMode = investigation ? investigation.sendMode : 'auto';
+        const running = investStatus === 'investigating' || investStatus === 'awaiting_reply';
+        const restartable = investStatus === 'stopped' || investStatus === 'concluded';
         return h('div', { className: 'epcp-reply' },
-          h('div', { className: 'epcp-sectionTitle' }, '回复', h('span', { className: 'epcp-sectionSub' }, '办理是动作，不需要跳页')),
+          h('div', { className: 'epcp-sectionTitle' }, '排查', h('span', { className: 'epcp-sectionSub' }, '多轮排查直到出结论，不跳页')),
           h('div', { className: 'epcp-row' },
             h(Button, {
               variant: 'primary',
               icon: 'sparkles',
-              loading: wb.op.analyzing,
-              busyText: '正在分析…',
-              onClick: () => wb.analyze('answer'),
-              title: '在原事项上生成可直接发送的短回复'
-            }, '办理并生成回复'),
-            h(Button, { size: 'md', icon: 'code', disabled: busy, onClick: wb.manual }, '人工起草'),
-            h(Button, { size: 'md', icon: 'chat', disabled: busy, onClick: () => wb.analyze('followup') }, '先追问')
+              loading: wb.op.investigating,
+              busyText: '正在排查…',
+              disabled: running,
+              onClick: () => wb.startInvestigate(restartable),
+              title: running
+                ? '排查进行中，可在上方停止'
+                : restartable
+                  ? '从头开始一轮新的排查'
+                  : '开始多轮排查：信息不足自动追问，出结论后显示在面板'
+            }, running ? '排查中（第 ' + ((investigation && investigation.round) || 0) + ' 轮）…' : restartable ? '重新排查' : '开始排查'),
+            h(Button, {
+              size: 'md',
+              icon: sendMode === 'auto' ? 'bolt' : 'eye',
+              disabled: wb.op.investigating,
+              onClick: wb.toggleSendMode,
+              title: '切换追问发送方式（与设置页同一配置项）：重要问题可切为人工审核'
+            }, sendMode === 'auto' ? '追问自动发' : '追问需确认'),
+            h(Button, { size: 'md', icon: 'edit', disabled: busy, onClick: wb.manual }, '人工起草'),
+            h(Button, {
+              size: 'md',
+              icon: 'check',
+              loading: wb.op.resolving,
+              busyText: '复核中…',
+              disabled: busy,
+              onClick: wb.checkResolved,
+              title: '根据会话记录判断该事项是否已被对方确认解决；达标自动完成'
+            }, '检查是否已解决')
           ),
-          h('p', { className: 'epcp-meta' }, '生成后默认只有一段 200 字以内的 IM 正文；文件行号与分析结论留在下方诊断区，不会外发。')
+          h('p', { className: 'epcp-meta' }, '排查会自动检索项目代码并分析聊天记录；信息不足时按上方开关自动追问或等人工确认，结论只显示在面板，发送始终由你决定。')
         );
       }
 
@@ -2725,14 +3035,93 @@ window.__ModuleLoader__.load({
       );
     }
 
-    /** 内部诊断：默认折叠，代码依据不外发。 */
+    /** 内部诊断：默认折叠，代码依据不外发。项目代码排查不依赖草稿，随时可展开。 */
     function DiagnosisPanel(props) {
       const wb = props.wb;
+      const todo = wb.detail.todo;
       const draft = wb.detail.draft;
       const summary = (draft && draft.internalSummary) || [];
       const missing = (draft && draft.missing) || [];
       const evidence = (draft && draft.evidence) || [];
-      if (!draft) return null;
+      const searchSeq = useRef(0);
+      const [pattern, setPattern] = useState('');
+      const [search, setSearch] = useState(null);
+      const [searching, setSearching] = useState(false);
+      const todoId = todo ? todo.id : '';
+      // 切换事项时清掉上一个项目的检索结果，避免命中顶着新项目名显示
+      useEffect(() => {
+        searchSeq.current += 1;
+        setSearch(null);
+        setSearching(false);
+      }, [todoId]);
+      if (!draft && !todo) return null;
+
+      const CODE_SEARCH_LIMIT = 20;
+      const CODE_LAYER_LABEL = { project: '项目层', province: '省版层', product: '产品层' };
+
+      /** 在归属项目的三层代码里直接检索；没有草稿也能查。 */
+      const runCodeSearch = async () => {
+        const keyword = String(pattern || '').trim();
+        if (!keyword) {
+          props.app.notify({ tone: 'warning', text: '先输入要检索的关键字：报错信息、类名、表名或页面名' });
+          return;
+        }
+        if (searching) return;
+        searchSeq.current += 1;
+        const mine = searchSeq.current;
+        setSearching(true);
+        try {
+          const result = await call('codeSearch', {
+            projectId: (todo && todo.project) || '',
+            pattern: keyword,
+            limit: CODE_SEARCH_LIMIT
+          });
+          if (searchSeq.current !== mine) return;
+          setSearch({ keyword: keyword, result: result || null });
+        } catch (error) {
+          if (searchSeq.current === mine) props.app.notify({ tone: 'error', text: '项目代码排查失败：' + errorText(error) });
+        } finally {
+          if (searchSeq.current === mine) setSearching(false);
+        }
+      };
+
+      let searchView = null;
+      if (search) {
+        const result = search.result || {};
+        const hits = Array.isArray(result.hits) ? result.hits : [];
+        searchView = hits.length
+          ? h('div', { className: 'epcp-section' },
+            h('p', { className: 'epcp-meta' },
+              '「' + search.keyword + '」命中 ' + hits.length + ' 条'
+                + (result.scanned ? ' · 扫描 ' + result.scanned + ' 个文件' : '')
+                + (result.truncated ? ' · 命中过多已截断，把关键字写具体些' : '')
+            ),
+            h('div', { className: 'epcp-evidence' },
+              hits.slice(0, CODE_SEARCH_LIMIT).map((hit, index) => {
+                const location = (hit.relative || hit.file || '未知文件') + ':' + (hit.line || 0);
+                return h('button', {
+                  key: 'cs-' + index,
+                  type: 'button',
+                  className: 'epcp-evidenceItem',
+                  title: '点击复制 文件:行号',
+                  onClick: () => copyText(location).then((ok) => props.app.notify({
+                    tone: ok ? 'success' : 'warning',
+                    text: ok ? '已复制 ' + location : '复制失败，请手动记录 ' + location
+                  }))
+                },
+                  h('span', { className: 'epcp-evidenceLoc' }, location),
+                  h('span', { className: 'epcp-meta' }, (CODE_LAYER_LABEL[hit.layer] || hit.layer || '代码层') + (hit.writable ? ' · 可写' : '')),
+                  h('span', { className: 'epcp-evidenceText' }, String(hit.text || '').slice(0, 160))
+                );
+              })
+            )
+          )
+          : h('div', { className: 'epcp-section' },
+            h('p', { className: 'epcp-meta' }, '未在项目中找到匹配内容'),
+            h('p', { className: 'epcp-meta' }, '换个更短的关键字再试：错误码、类名、表名、页面名或菜单名。')
+          );
+      }
+
       return h('div', { className: 'epcp-diag' },
         h('button', {
           type: 'button',
@@ -2742,21 +3131,23 @@ window.__ModuleLoader__.load({
         },
           h(Icon, { name: wb.diagOpen ? 'down' : 'right', size: 14 }),
           '内部诊断与代码证据',
-          h('span', { className: 'epcp-meta' }, summary.length + ' 条结论 · ' + evidence.length + ' 处依据'),
+          draft ? h('span', { className: 'epcp-meta' }, summary.length + ' 条结论 · ' + evidence.length + ' 处依据') : null,
           h('span', { className: 'epcp-meta' }, '（默认不进入发送正文）')
         ),
         wb.diagOpen
           ? h('div', { className: 'epcp-diagBody' },
-            summary.length
-              ? h('ul', { className: 'epcp-diagList' }, summary.slice(0, 3).map((line, index) => h('li', { key: 'sum-' + index }, line)))
-              : h('p', { className: 'epcp-meta' }, '这次没有可用的内部结论。'),
-            missing.length
+            draft
+              ? (summary.length
+                ? h('ul', { className: 'epcp-diagList' }, summary.slice(0, 3).map((line, index) => h('li', { key: 'sum-' + index }, line)))
+                : h('p', { className: 'epcp-meta' }, '这次没有可用的内部结论。'))
+              : null,
+            draft && missing.length
               ? h('div', { className: 'epcp-section' },
                 h('div', { className: 'epcp-sectionTitle' }, '待确认'),
                 h('ul', { className: 'epcp-diagList' }, missing.slice(0, 2).map((line, index) => h('li', { key: 'miss-' + index }, line)))
               )
               : null,
-            evidence.length
+            draft && evidence.length
               ? h('div', { className: 'epcp-section' },
                 h('div', { className: 'epcp-sectionTitle' }, '代码依据', h('span', { className: 'epcp-sectionSub' }, '文件:行号，可点击复制')),
                 h('div', { className: 'epcp-evidence' },
@@ -2779,7 +3170,37 @@ window.__ModuleLoader__.load({
                 )
               )
               : null,
-            draft.aiMeta && draft.aiMeta.degraded
+            h('div', { className: 'epcp-section' },
+              h('div', { className: 'epcp-sectionTitle' }, '项目代码排查',
+                h('span', { className: 'epcp-sectionSub' }, '在对应项目的项目层/省版层/产品层里直接检索')),
+              todo && todo.project
+                ? h('div', { className: 'epcp-row' },
+                  h(Badge, { tone: 'brand' }, projectName(props.app.projects, todo.project)),
+                  todo.projectSource === 'member' && todo.projectMember
+                    ? h('span', { className: 'epcp-meta', title: '该会话里出现的人员已配置到该项目，事项默认归属该项目' }, '按人员 · ' + todo.projectMember)
+                    : null
+                )
+                : h('p', { className: 'epcp-meta is-warn' }, '未识别项目：检索会用第一个项目；到设置里给项目配置 members（人员），或在项目映射里补充关键词'),
+              h('div', { className: 'epcp-row' },
+                h('input', {
+                  className: 'epcp-input epcp-grow',
+                  type: 'text',
+                  placeholder: '输入报错关键字、类名、表名或页面名',
+                  value: pattern,
+                  'aria-label': '项目代码排查关键字',
+                  onChange: (event) => setPattern(event.target.value),
+                  onKeyDown: (event) => {
+                    // 中文输入法用回车选词时不要触发检索
+                    if (event.key !== 'Enter' || (event.nativeEvent && event.nativeEvent.isComposing)) return;
+                    event.preventDefault();
+                    runCodeSearch();
+                  }
+                }),
+                h(Button, { icon: 'search', loading: searching, busyText: '检索中', onClick: runCodeSearch }, '检索')
+              ),
+              searchView
+            ),
+            draft && draft.aiMeta && draft.aiMeta.degraded
               ? h('p', { className: 'epcp-meta is-warn' }, '这条草稿是规则兜底生成（模型不可用），发送前请逐条核对。')
               : null
           )
@@ -2823,6 +3244,9 @@ window.__ModuleLoader__.load({
             h(Badge, { tone: status.tone }, status.label),
             todo.quiet ? h(Badge, { tone: 'warning' }, '免打扰') : null,
             todo.project ? h(Badge, { tone: 'brand' }, projectName(app.projects, todo.project)) : null,
+            todo.project && todo.projectSource === 'member' && todo.projectMember
+              ? h('span', { className: 'epcp-meta', title: '该会话里出现的人员已配置到该项目，事项默认归属该项目' }, '按人员 · ' + todo.projectMember)
+              : null,
             h('span', null, waitText(todo)),
             h('span', null, '版本 ' + todo.version)
           )
@@ -2832,6 +3256,27 @@ window.__ModuleLoader__.load({
             h('div', { className: 'epcp-sectionTitle' }, '需要我做什么'),
             h('div', { className: 'epcp-quote' }, todo.ask || todo.summary || '（没有可用摘要）')
           ),
+          todo.suspectedResolvedAt
+            ? h(InlineAlert, {
+              tone: 'warning',
+              title: '疑似已解决',
+              actions: h('div', { className: 'epcp-row' },
+                h(Button, {
+                  size: 'sm',
+                  variant: 'primary',
+                  icon: 'check',
+                  disabled: busy,
+                  onClick: () => wb.statusAction('complete')
+                }, '确认完成'),
+                h(Button, {
+                  size: 'sm',
+                  icon: 'close',
+                  disabled: busy,
+                  onClick: wb.clearSuspected
+                }, '还没解决')
+              )
+            }, '聊天记录里出现解决确认，但置信度未达自动完成门槛，请确认是否已处理完。')
+            : null,
           h('section', { className: 'epcp-section' },
             h('div', { className: 'epcp-sectionTitle' },
               '最近关键消息',
@@ -2857,6 +3302,7 @@ window.__ModuleLoader__.load({
             )),
             !messages.length ? h('p', { className: 'epcp-meta' }, '这条事项还没有关联到具体消息。') : null
           ),
+          h(InvestigationPanel, { app: app, wb: wb }),
           h(ReplyPanel, { app: app, wb: wb }),
           h(DiagnosisPanel, { app: app, wb: wb }),
           h('section', { className: 'epcp-section' },
@@ -3672,6 +4118,27 @@ window.__ModuleLoader__.load({
         }
       };
 
+      /** 导出排查结论明细：不动任务清单生成逻辑，独立材料供核对与归档。 */
+      const exportConclusions = async (format) => {
+        const from = String(form.from || (report && report.fromDate) || '');
+        const to = String(form.to || (report && report.toDate) || from);
+        if (!from) {
+          setError('先选好日期区间再导出排查结论');
+          return;
+        }
+        setOp((prev) => Object.assign({}, prev, { exporting: 'conclusion-' + format }));
+        setError('');
+        setNotice('');
+        try {
+          const result = await call('exportConclusions', { from: from, to: to, format: format });
+          setNotice('已导出 ' + ((result && result.count) || 0) + ' 条排查结论到 ' + (result && result.path ? result.path : '未知路径'));
+        } catch (exportError) {
+          setError('导出排查结论失败：' + errorText(exportError));
+        } finally {
+          setOp((prev) => Object.assign({}, prev, { exporting: '' }));
+        }
+      };
+
       const days = report && report.days ? Object.keys(report.days).sort() : [];
       const total = report && Array.isArray(report.items) ? report.items.length : 0;
 
@@ -3700,7 +4167,15 @@ window.__ModuleLoader__.load({
                 onClick: () => exportAs(format.value),
                 title: '导出为 ' + format.label
               }, format.label))
-              : null
+              : null,
+            h(Button, {
+              size: 'sm',
+              icon: 'audit',
+              loading: op.exporting === 'conclusion-markdown',
+              busyText: '导出中',
+              onClick: () => exportConclusions('markdown'),
+              title: '把当前区间的排查结论导出为明细文档（问题定位 / 原因 / 方案 / 证据）'
+            }, '导出排查结论')
           )
         ),
         h('div', { className: 'epcp-filters', style: { border: '1px solid var(--epcp-border)', borderRadius: '8px', padding: '12px', marginBottom: '12px', background: 'var(--epcp-surface)' } },
@@ -4077,6 +4552,13 @@ window.__ModuleLoader__.load({
       const [savedWords, setSavedWords] = useState('');
       const [wordState, setWordState] = useState({ saving: false, message: '', tone: 'info' });
       const [catalog, setCatalog] = useState(null);
+      // 「人员与项目」卡片：独立于上方 form/base 保存，读写的是 projects[].members 同一份数据
+      const memberKey = cfg && Array.isArray(cfg.memberBindings) ? JSON.stringify(cfg.memberBindings) : '';
+      const [memberSync, setMemberSync] = useState(null);
+      const [memberDraft, setMemberDraft] = useState(null);
+      const [memberSaving, setMemberSaving] = useState(false);
+      const [memberMessage, setMemberMessage] = useState(null);
+      const [newMember, setNewMember] = useState({ projectId: '', name: '', userId: '', aliases: '' });
 
       const toForm = (values, list) => {
         const next = {};
@@ -4096,6 +4578,21 @@ window.__ModuleLoader__.load({
         setBase(next);
       }, [valuesKey]);
 
+      /** 人员绑定统一字段顺序，便于用 JSON 比较判断「有没有未保存修改」。 */
+      const normalizeMembers = (list) => (Array.isArray(list) ? list : []).map((item) => ({
+        projectId: String((item && item.projectId) || ''),
+        userId: String((item && item.userId) || ''),
+        name: String((item && (item.name || item.label)) || ''),
+        aliases: Array.isArray(item && item.aliases) ? item.aliases.map((alias) => String(alias || '')).filter(Boolean) : []
+      }));
+
+      useEffect(() => {
+        if (!memberKey) return;
+        const list = normalizeMembers(JSON.parse(memberKey));
+        setMemberSync(list);
+        setMemberDraft(normalizeMembers(list));
+      }, [memberKey]);
+
       const wordsText = cfg && Array.isArray(cfg.sensitiveWords) ? cfg.sensitiveWords.join('、') : '';
       useEffect(() => {
         if (!cfg || !Array.isArray(cfg.sensitiveWords)) return;
@@ -4113,11 +4610,12 @@ window.__ModuleLoader__.load({
 
       const dirty = JSON.stringify(form) !== JSON.stringify(base);
       const wordsDirty = words !== savedWords;
+      const memberDirty = JSON.stringify(memberDraft) !== JSON.stringify(memberSync);
 
       useEffect(() => {
-        app.setDirty('settings', dirty || wordsDirty);
+        app.setDirty('settings', dirty || wordsDirty || memberDirty);
         return () => app.setDirty('settings', false);
-      }, [dirty, wordsDirty, app]);
+      }, [dirty, wordsDirty, memberDirty, app]);
 
       const setField = (key, value) => setForm((prev) => Object.assign({}, prev, { [key]: value }));
 
@@ -4176,6 +4674,89 @@ window.__ModuleLoader__.load({
           setWordState({ saving: false, message: '已保存 ' + list.length + ' 个敏感词 · ' + fmtClock(Date.now()), tone: 'success' });
         } catch (saveError) {
           setWordState({ saving: false, message: '保存失败：' + errorText(saveError), tone: 'error' });
+        }
+      };
+
+      /** 解析别名输入：支持中英文逗号、顿号、分号与空格分隔。 */
+      const parseAliases = (text) => String(text || '')
+        .split(/[,，、;；\s]+/)
+        .map((alias) => alias.trim())
+        .filter(Boolean)
+        .slice(0, 5);
+
+      const addMember = () => {
+        const projects = Array.isArray(cfg && cfg.projects) ? cfg.projects : [];
+        const projectId = projects.some((project) => project.id === newMember.projectId)
+          ? newMember.projectId
+          : (projects[0] ? projects[0].id : '');
+        if (!projectId) {
+          app.notify({ tone: 'warning', text: '还没有配置项目，先到「项目映射与追问模板」里添加' });
+          return;
+        }
+        const typed = String(newMember.name || '').trim();
+        if (!typed) {
+          app.notify({ tone: 'warning', text: '先填姓名或 userId' });
+          return;
+        }
+        // 纯 ASCII 标识符按 userId 记，其余按姓名记；两者都参与人员命中
+        const userId = /^[A-Za-z0-9_.@:\-]+$/.test(typed) ? typed : '';
+        const key = typed.toLowerCase();
+        const draft = Array.isArray(memberDraft) ? memberDraft : [];
+        const duplicated = draft.some((item) => item.projectId === projectId
+          && (String(item.userId || '').toLowerCase() === key || String(item.name || '').toLowerCase() === key));
+        if (duplicated) {
+          app.notify({ tone: 'warning', text: '「' + typed + '」在这个项目里已经配过了' });
+          return;
+        }
+        setMemberDraft(draft.concat([{
+          projectId: projectId,
+          userId: userId,
+          name: typed,
+          aliases: parseAliases(newMember.aliases)
+        }]));
+        setMemberMessage(null);
+        setNewMember({ projectId: projectId, name: '', userId: '', aliases: '' });
+      };
+
+      const removeMember = (index) => {
+        setMemberDraft((prev) => (Array.isArray(prev) ? prev.filter((item, at) => at !== index) : prev));
+        setMemberMessage(null);
+      };
+
+      const resetMembers = () => {
+        setMemberDraft(normalizeMembers(memberSync));
+        setMemberMessage(null);
+      };
+
+      const saveMembers = async () => {
+        if (memberSaving) return;
+        const draft = Array.isArray(memberDraft) ? memberDraft : [];
+        setMemberSaving(true);
+        setMemberMessage(null);
+        try {
+          const result = await call('saveMemberBindings', {
+            bindings: draft.map((item) => ({
+              projectId: item.projectId,
+              userId: item.userId,
+              name: item.name,
+              aliases: item.aliases
+            }))
+          });
+          const list = normalizeMembers(Array.isArray(result && result.bindings) ? result.bindings : draft);
+          setMemberSync(list);
+          setMemberDraft(normalizeMembers(list));
+          const count = Number(result && result.count);
+          const updated = Number(result && result.backfill && result.backfill.updated) || 0;
+          app.notify({
+            tone: 'success',
+            text: '已保存 ' + (Number.isFinite(count) ? count : list.length) + ' 条人员绑定'
+              + (updated ? '，并重算了 ' + updated + ' 个事项的项目归属' : '')
+          });
+          await app.refreshConfig();
+        } catch (error) {
+          setMemberMessage({ tone: 'error', text: '保存失败：' + errorText(error) });
+        } finally {
+          setMemberSaving(false);
         }
       };
 
@@ -4324,8 +4905,8 @@ window.__ModuleLoader__.load({
         rhythm: ['同步与分析节奏', '同步间隔决定多久拉一次新消息，分析间隔决定队列多久消费一次；改完下一轮生效。'],
         item: ['事项判定阈值', '回看窗口、私聊静默与无活动归档天数，改动立刻影响后续分析。'],
         report: ['任务清单', '每天生成的工时口径任务条数，以及是否包含周末。'],
-        auto: ['自动追问', '只对固定模板、无敏感词、未超频的同事会话生效；关闭后仍需手动点发送。'],
-        data: ['项目映射与追问模板', 'JSON 数组。项目映射决定代码检索范围；模板决定自动追问能发哪些固定文案。']
+        auto: ['自动追问、排查闭环与解决复核', '固定模板追问只对无敏感词、未超频的同事会话生效。排查闭环：信息不足时按「排查追问发送方式」自动发追问（仅私聊）或停在面板等人工确认；达到轮次上限自动停轮；追问超时只提醒不关闭。解决复核：短确认消息（"好了""解决了"）会被强制送模型判定；定时批量复核只处理会话有新消息的事项，达标自动完成（可恢复），不达标标记"疑似已解决"。'],
+        data: ['项目映射与追问模板', 'JSON 数组。项目映射决定代码检索范围；模板决定自动追问能发哪些固定文案。项目映射的每项可加 members 数组（填姓名、姓名别名或 userId），该人员私聊或所在群聊的问题会默认归属该项目，并决定办理时的代码检索范围。']
       };
 
       const card = (group, extra) => {
@@ -4340,6 +4921,109 @@ window.__ModuleLoader__.load({
           meta[1] ? h('p', { className: 'epcp-cardDesc' }, meta[1]) : null,
           list.map(renderField),
           extra || null
+        );
+      };
+
+      /** 人员与项目：项目 ↔ 人员的增删改，写回 projects[].members 同一份数据。 */
+      const renderMemberCard = () => {
+        if (!cfg || !Array.isArray(cfg.memberBindings)) return null;
+        const projects = Array.isArray(cfg.projects) ? cfg.projects : [];
+        const draft = Array.isArray(memberDraft) ? memberDraft : [];
+        const byMemberOff = (cfg.values && cfg.values.projectByMember === false) || form.projectByMember === 'false';
+        const currentProjectId = projects.some((project) => project.id === newMember.projectId)
+          ? newMember.projectId
+          : (projects[0] ? projects[0].id : '');
+        const groups = [];
+        const groupAt = {};
+        for (const item of draft) {
+          const projectId = String(item.projectId || '');
+          if (!groupAt[projectId]) {
+            groupAt[projectId] = { id: projectId, items: [] };
+            groups.push(groupAt[projectId]);
+          }
+          groupAt[projectId].items.push(item);
+        }
+        const memberChip = (item) => {
+          const label = item.name || item.userId || '未命名';
+          const index = draft.indexOf(item);
+          return h('span', {
+            key: label + '|' + (item.userId || '') + '|' + index,
+            className: 'epcp-row',
+            style: { gap: '2px' },
+            title: item.aliases.length ? '别名：' + item.aliases.join('、') : undefined
+          },
+            h(Badge, null, label),
+            item.userId && item.userId !== label ? h('span', { className: 'epcp-mono epcp-meta' }, '· ' + item.userId) : null,
+            h(IconButton, {
+              size: 'sm',
+              icon: 'trash',
+              label: '移除「' + label + '」',
+              onClick: () => removeMember(index)
+            })
+          );
+        };
+        return h('section', { className: 'epcp-card' },
+          h('div', { className: 'epcp-cardHead' },
+            h('h2', { className: 'epcp-cardTitle' }, '人员与项目'),
+            memberDirty ? h(Badge, { tone: 'warning' }, '未保存修改') : null
+          ),
+          h('p', { className: 'epcp-cardDesc' }, '给项目配上人员：这个人的私聊、以及包含他的群聊里提的问题，会默认算作该项目的事情，办理时直接检索该项目代码。'),
+          byMemberOff
+            ? h(InlineAlert, { tone: 'warning' }, '当前关闭了「按人员归属项目」（在「事项判定阈值」卡片里开启后才会生效）。')
+            : null,
+          groups.length
+            ? h('div', { className: 'epcp-section', style: { gap: '10px' } },
+              groups.map((group) => h('div', { key: 'mg-' + group.id, className: 'epcp-section' },
+                h('div', { className: 'epcp-sectionTitle' },
+                  projectName(projects, group.id),
+                  h(Badge, null, group.items.length + ' 人')
+                ),
+                h('div', { className: 'epcp-row' }, group.items.map(memberChip))
+              ))
+            )
+            : (Array.isArray(memberDraft)
+              ? h('p', { className: 'epcp-meta' }, '还没有配置人员。加上之后，这个人的私聊和所在群聊的问题会自动归到这个项目。')
+              : null),
+          h('div', { className: 'epcp-row' },
+            h('select', {
+              className: 'epcp-select',
+              value: currentProjectId,
+              'aria-label': '选择项目',
+              onChange: (event) => setNewMember(Object.assign({}, newMember, { projectId: event.target.value }))
+            }, projects.length
+              ? projects.map((project) => h('option', { key: project.id, value: project.id }, project.name))
+              : h('option', { key: '', value: '' }, '还没有配置项目')),
+            h('input', {
+              className: 'epcp-input',
+              type: 'text',
+              placeholder: '姓名或 userId',
+              value: newMember.name,
+              'aria-label': '姓名或 userId',
+              onChange: (event) => setNewMember(Object.assign({}, newMember, { name: event.target.value }))
+            }),
+            h('input', {
+              className: 'epcp-input',
+              type: 'text',
+              placeholder: '别名，可空，多个用逗号分隔',
+              value: newMember.aliases,
+              'aria-label': '别名',
+              onChange: (event) => setNewMember(Object.assign({}, newMember, { aliases: event.target.value }))
+            }),
+            h(Button, { icon: 'plus', onClick: addMember }, '添加')
+          ),
+          h('div', { className: 'epcp-actions' },
+            h(Button, {
+              variant: 'primary',
+              icon: 'save',
+              loading: memberSaving,
+              busyText: '保存中',
+              disabled: !memberDirty || memberSaving,
+              onClick: saveMembers
+            }, '保存人员配置'),
+            h(Button, { size: 'md', icon: 'restore', disabled: !memberDirty || memberSaving, onClick: resetMembers }, '撤销')
+          ),
+          memberMessage ? h(InlineAlert, { tone: memberMessage.tone === 'error' ? 'error' : 'warning' }, memberMessage.text) : null,
+          h('p', { className: 'epcp-meta' }, '保存后立刻按新配置重算存量事项的项目归属；这里改的和「项目映射」里的 members 是同一份数据。')
         );
       };
 
@@ -4378,6 +5062,7 @@ window.__ModuleLoader__.load({
             card('item'),
             card('report'),
             card('auto'),
+            renderMemberCard(),
             card('data'),
             h('section', { className: 'epcp-card' },
               h('div', { className: 'epcp-cardHead' },

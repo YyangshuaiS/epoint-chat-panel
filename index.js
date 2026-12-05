@@ -18,6 +18,7 @@ import { ItemEngine } from './src/engine/item-engine.js';
 import { ReportEngine } from './src/engine/report.js';
 import { LlmHelper } from './src/engine/llm.js';
 import { CaseRunner } from './src/case/runner.js';
+import { Investigator } from './src/case/investigator.js';
 import { Sender } from './src/send/sender.js';
 import { createApi, createPatchStatus } from './src/api/routes.js';
 
@@ -229,10 +230,29 @@ export function apply(ctx, rawConfig) {
       } catch (error) {
         logger.warn(`历史上下文补齐失败：${error instanceof Error ? error.message : String(error)}`);
       }
+      try {
+        const reassigned = state.items.backfillProjectByPeople();
+        if (reassigned.updated) {
+          logger.info(`已按人员配置纠正 ${reassigned.updated} 个事项的项目归属`);
+        }
+      } catch (error) {
+        logger.warn(`项目归属回填失败：${error instanceof Error ? error.message : String(error)}`);
+      }
       state.todo = new TodoEngine({ store, config, llm, logger, syncer, items: state.items });
       state.report = new ReportEngine({ store, config, llm, logger });
       state.caseRunner = new CaseRunner({ store, config, llm, logger, syncer });
       state.sender = new Sender({ bridge, store, config, logger, caseRunner: state.caseRunner });
+      // 排查闭环：状态机 + 防抖续轮；ItemEngine 通过钩子属性接入（避免装配顺序耦合）
+      state.investigator = new Investigator({
+        store,
+        config,
+        llm,
+        logger,
+        caseRunner: state.caseRunner,
+        sender: state.sender,
+        emit
+      });
+      state.items.investigator = state.investigator;
 
       const patchStatus = createPatchStatus(config);
       state.dispatch = createApi({
@@ -247,6 +267,7 @@ export function apply(ctx, rawConfig) {
         report: state.report,
         caseRunner: state.caseRunner,
         sender: state.sender,
+        investigator: state.investigator,
         llm,
         patchStatus,
         logger
@@ -394,6 +415,30 @@ export function apply(ctx, rawConfig) {
 
     loop('队列分析', () => drainQueue('队列分析'), 'analysisIntervalSec', 30);
 
+    // 批量解决复核（P1）：定时扫"会话有新消息的活跃事项"，确认已解决的自动收尾
+    loop('批量解决复核', async () => {
+      const deps = await ensureReady();
+      if (!deps.investigator) return null;
+      const result = await deps.investigator.reviewResolutions({ limit: 10 });
+      if (result && (result.resolved || result.suspected)) {
+        emit('item.updated', {
+          kind: 'resolution',
+          resolved: result.resolved || 0,
+          suspected: result.suspected || 0
+        });
+      }
+      return result;
+    }, 'resolveCheckIntervalSec', 300);
+
+    // 追问等待超时巡检（P1）：超时只提醒，不关闭事项、不自动重发
+    loop('排查等待超时巡检', async () => {
+      const deps = await ensureReady();
+      if (!deps.investigator) return null;
+      const result = deps.investigator.checkAwaitingTimeout();
+      if (result && result.notified) emit('item.updated', { kind: 'invest.timeout', notified: result.notified });
+      return result;
+    }, 'analysisIntervalSec', 60);
+
     // 启动后 10 秒做一次轻量同步，让面板尽快有数据
     later(() => {
       ensureReady()
@@ -417,6 +462,11 @@ export function apply(ctx, rawConfig) {
     };
   });
 
+
+  // 排查防抖定时器独立清理：不依赖定时器 effect 的执行顺序
+  ctx.effect(() => () => {
+    if (state.investigator) state.investigator.dispose();
+  });
 
   logger.info(`已加载（数据目录 ${dataDir(config.dataDir)}）`);
 }
@@ -521,23 +571,46 @@ function registerTools(ctx, rawTools, { ensureReady, config, logger }) {
     },
     {
       name: 'project_locate',
-      description: '根据消息内容推断属于哪个项目（淮安/临沂/无锡），并给出三层代码路径与可写模块。',
+      description: '判断某个会话或文本属于哪个项目（淮安/临沂/无锡）：优先按项目配置的人员归属，其次按文本关键词；并给出三层代码路径与可写模块。',
       parameters: {
         type: 'object',
-        properties: { text: { type: 'string', description: '要判断的项目相关文本' } },
-        required: ['text']
+        properties: {
+          text: { type: 'string', description: '要判断的项目相关文本（可省略，给了 conversationId 时会先按人员归属判断）' },
+          conversationId: { type: 'string', description: '会话 id（形如 1_<userId> 或 3_<groupId>），可省略' }
+        }
       },
       output: textOutput,
       async execute(args) {
-        await ensureReady();
+        const { store } = await ensureReady();
         const { matchProject, writableModulesOf } = await import('./src/config.js');
-        const project = matchProject(config.projects, String(args.text || ''));
+        const { resolveProjectByPeople } = await import('./src/engine/project-people.js');
+        let project = null;
+        let basis = '';
+        let member = '';
+        const conversationId = String((args && args.conversationId) || '').trim();
+        if (conversationId) {
+          const conversation = store.get('SELECT * FROM conversations WHERE id = ?', conversationId);
+          if (conversation) {
+            const people = resolveProjectByPeople({ projects: config.projects, conversation, message: null, store });
+            if (people) {
+              project = people.project;
+              basis = '按人员（' + (people.detail || '人员归属') + '）';
+              member = String(people.memberLabel || '');
+            }
+          }
+        }
         if (!project) {
-          return { text: '未能从文本判断项目，需要确认是淮安、临沂还是无锡。' };
+          project = matchProject(config.projects, String((args && args.text) || ''));
+          if (project) basis = '按文本关键词';
+        }
+        if (!project) {
+          return { text: '未能判断项目：可以补 conversationId 按人员归属判断，或在设置里给项目配置 members（人员）；也可以明确说下是淮安、临沂还是无锡。' };
         }
         return {
           text: [
             `项目：${project.name}`,
+            basis ? `归属依据：${basis}` : '',
+            member ? `命中人员：${member}` : '',
             `项目层：${project.repoProject}`,
             project.repoProvince ? `省版层：${project.repoProvince}（只读）` : '',
             project.repoProduct ? `产品层：${project.repoProduct}（只读）` : '',

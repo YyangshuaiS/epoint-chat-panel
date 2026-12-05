@@ -1,23 +1,40 @@
 /**
  * 任务清单生成（需求文档 6.3）。
  *
- * 与待办的区别：任务清单是「我做过什么」，取材自我发出的消息和我参与处理的问题，
+ * 与待办的区别：任务清单是「工作产出」，取材自我发出的消息和我参与处理的问题，
  * 按自然日分组，每天 4-6 条，导出列名对齐工时系统。
+ *
+ * 正文按工作日报口径书写：以事项为主语客观陈述，不出现「谁反馈了什么、我做了什么」
+ * 这类对话式复盘；提示词见 REPORT_SYSTEM，命中 DIALOGIC 只记日志不改写输出。
  */
 import { randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildXlsx } from '../util/xlsx.js';
 
-const REPORT_SYSTEM = `你是开发者的工时填报助手。给你某一天我与同事的即时通讯片段，请把它归纳成当天的任务清单。
-要求：
-- 每条任务标题不超过 20 字，动宾结构（例如"排查淮安开标异常"），不要用"处理问题"这类空泛表述
-- 每条任务内容 60-120 字，包含：项目/模块、遇到的问题现象、我的处理动作、结论或进展
-- 只使用我实际发出或参与的内容，不推测、不编造项目编号、人名、报错
+const REPORT_SYSTEM = `你是开发者的工时填报助手。给你某一天的即时通讯片段，请把它归纳成当天的任务清单（工作日报口径）。
+
+写作口径（必须严格遵守）：
+- 每条任务是一个「工作事项」，用书面语客观陈述：做了什么、怎么做的、结果如何
+- 句子的主语是事项本身，通常直接省略主语写动作与结论，例如「核对页面展示号码来源，确认 400 电话为历史截图，当前配置无误」
+- 禁止对话式叙述：不要写「某某反馈/要求/表示/说」「我回复/我告知/我让对方」「对方称」「她判断」「让其再试」「跟我说」这类句子
+- 不出现人称：不要出现「我」「你」「他」「她」「对方」「大家」以及任何同事姓名、昵称
+- 不写沟通动作本身（沟通、反馈、回复、告知、转达、催促、请示），只写这件事本身的技术处理与结论
+- 每条内容 60-120 字，包含：项目/模块、问题现象、处理动作、结论或进展
+- 标题不超过 20 字，动宾结构，例如「排查正式环境工单权限异常」；不要用「处理问题」「沟通协调」这类空泛表述
 - 按重要程度排序，第一条是当天主线
-- 如果当天消息很少，可以少于目标条数，不要凑数
+- 只有一份材料时也可以只写 1 条；材料少就少写，不要凑数，不要把几条无关的事硬拼成一条
+- 只使用材料里出现的事实，不推测、不编造项目编号、报错信息、结论
+
+示例：
+不合格：郑心雨反馈两个标段交易文件价格应为 0 但页面修改未生效，我核对后直接改数据并回复已改。
+合格：两个标段交易文件价格应为 0，页面修改后未生效；核对标段数据后修正价格字段，并清理合同备案名称中的分号，相关标段数据恢复正常。
+
 输出 JSON 数组，每项字段：title、content。
 不要输出 JSON 以外的任何内容。`;
+
+/** 对话式叙述的特征词：命中说明模型没按日报口径输出，仅用于日志告警。 */
+const DIALOGIC = /(?:^|[，。；：、\s])我(?![方们])|对方(?:称|说|反馈|回复|表示|要求)|(?:反馈|回复|告知|催促|转达)说|让其|让她|让他|跟我说/;
 
 export class ReportEngine {
   constructor({ store, config, llm, logger }) {
@@ -155,19 +172,20 @@ export class ReportEngine {
     const payload = {
       date: day,
       conversationCount: conversationIds.length,
+      // 私聊不给对方姓名、上下文只标「我/他人」：日报口径的正文里不允许出现人称
       myMessages: rows.map((row) => ({
-        conv: row.convTitle || '',
+        conv: Number(row.convType || 1) === 3 ? (row.convTitle || '群组') : '私聊',
         text: String(row.text || '').slice(0, 240)
       })),
       context: contextMessages.slice(0, 200).map((message) => ({
-        from: Number(message.direction) === 1 ? '我' : message.senderName || '',
+        who: Number(message.direction) === 1 ? '我' : '他人',
         text: String(message.text || '').slice(0, 160)
       }))
     };
 
     let items;
     try {
-      const prompt = `请把下面这一天我参与的工作归纳成 ${perDay} 条左右的任务（可少不可凑数）。\n\n${JSON.stringify(payload, null, 2)}`;
+      const prompt = `下面是 ${day} 的即时通讯原始片段，who/conv 只用于判断上下文，不要写进输出。请按工作日报口径归纳成 ${perDay} 条左右的任务（可少不可凑数）。\n\n${JSON.stringify(payload, null, 2)}`;
       const parsed = await this.llm.completeJson({
         system: REPORT_SYSTEM,
         prompt,
@@ -188,6 +206,11 @@ export class ReportEngine {
         content: String(item.content || '').slice(0, 400)
       }))
       .filter((item) => item.title && item.content);
+
+    const dialogic = cleaned.filter((item) => DIALOGIC.test(String(item.title || '') + String(item.content || '')));
+    if (dialogic.length) {
+      this.logger.warn(`生成 ${day} 的任务有 ${dialogic.length} 条含对话式叙述：${dialogic[0].title}`);
+    }
 
     if (!cleaned.length) {
       throw new Error(`生成 ${day} 任务失败：模型没有返回有效任务。本次未写入任务清单，请稍后重试。`);
@@ -361,6 +384,113 @@ export class ReportEngine {
     const row = this.store.get("SELECT value FROM settings WHERE key = 'myUserId'");
     return row ? row.value : '';
   }
+
+  // ---------------------------------------------------------------- 排查结论
+
+  /**
+   * 某天已出结论的排查（2026-12-03 设计文档 P2「结论导出」）。
+   *
+   * 只读 cases.conclusion_json，不改任务清单生成逻辑——日报仍按"我发出的消息"
+   * 归纳，排查结论作为独立材料供导出与核对使用。
+   */
+  conclusionsOf(fromDate, toDate) {
+    const from = dayStart(fromDate);
+    const to = dayStart(toDate, true);
+    if (!Number.isFinite(from) || !Number.isFinite(to)) return [];
+    const rows = this.store.all(
+      `SELECT c.id AS caseId, c.todo_id AS todoId, c.conclusion_json AS conclusionJson, c.round AS round,
+              t.title AS todoTitle, t.conversation_id AS conversationId, t.project_id AS projectId,
+              conv.title AS conversationTitle, conv.conversation_type AS conversationType
+       FROM cases c
+       JOIN todos t ON t.id = c.todo_id
+       LEFT JOIN conversations conv ON conv.id = t.conversation_id
+       WHERE c.invest_status = 'concluded' AND c.conclusion_json <> ''
+       ORDER BY c.rowid DESC LIMIT 500`
+    );
+    return rows.map((row) => {
+      const conclusion = safeJson(row.conclusionJson) || {};
+      const concludedAt = Number(conclusion.concludedAt || 0);
+      return {
+        caseId: row.caseId,
+        todoId: row.todoId,
+        todoTitle: row.todoTitle || '',
+        conversationTitle: row.conversationTitle || '',
+        conversationType: Number(row.conversationType || 1),
+        projectId: row.projectId || '',
+        round: Number(row.round || 0),
+        concludedAt,
+        problem: String(conclusion.problem || ''),
+        cause: String(conclusion.cause || ''),
+        solution: String(conclusion.solution || ''),
+        evidence: Array.isArray(conclusion.evidence) ? conclusion.evidence.slice(0, 10) : [],
+        confidence: Number(conclusion.confidence || 0),
+        source: String(conclusion.source || 'investigation')
+      };
+    }).filter((item) => item.concludedAt >= from && item.concludedAt < to);
+  }
+
+  /** 导出排查结论明细（json / excel / csv / markdown），文件名带区间。 */
+  exportConclusions({ from, to, format = 'markdown' } = {}, outDir) {
+    const fromDate = normalizeDate(from);
+    const toDate = normalizeDate(to);
+    if (!fromDate || !toDate) throw new Error('时间区间不合法');
+    const conclusions = this.conclusionsOf(fromDate, toDate);
+    if (!conclusions.length) throw new Error('该区间没有已得出结论的排查');
+    const stamp = `${fromDate}_${toDate}`;
+    const base = join(outDir || '.', `排查结论_${stamp}`);
+    const rowsData = conclusions.map((item, index) => ({
+      seq: index + 1,
+      day: formatDay(new Date(item.concludedAt)),
+      标题: item.todoTitle,
+      问题定位: item.problem,
+      原因: item.cause,
+      解决方案: item.solution,
+      证据: item.evidence.join('；'),
+      轮次: item.round,
+      置信度: item.confidence ? Math.round(item.confidence * 100) + '%' : '',
+      会话: (item.conversationType === 3 ? '群组 · ' : '私聊 · ') + (item.conversationTitle || '')
+    }));
+
+    if (format === 'json') {
+      const path = `${base}.json`;
+      writeFileSync(path, JSON.stringify({ from: fromDate, to: toDate, conclusions }, null, 2), 'utf8');
+      return { path, count: conclusions.length };
+    }
+    if (format === 'excel' || format === 'xlsx') {
+      const header = ['序号', '日期', '标题', '问题定位', '原因', '解决方案', '证据', '轮次', '置信度', '会话'];
+      const rows = [header, ...rowsData.map((item) => [
+        item.seq, item.day, item.标题, item.问题定位, item.原因, item.解决方案, item.证据, item.轮次, item.置信度, item.会话
+      ])];
+      const buffer = buildXlsx([{ name: '排查结论', rows }]);
+      const path = `${base}.xlsx`;
+      writeFileSync(path, buffer);
+      return { path, count: conclusions.length };
+    }
+    if (format === 'csv') {
+      const header = ['序号', '日期', '标题', '问题定位', '原因', '解决方案', '证据', '轮次', '置信度', '会话'];
+      const lines = [header.join(',')];
+      for (const item of rowsData) {
+        lines.push([item.seq, item.day, item.标题, item.问题定位, item.原因, item.解决方案, item.证据, item.轮次, item.置信度, item.会话]
+          .map(csvCell).join(','));
+      }
+      const path = `${base}.csv`;
+      writeFileSync(path, `\uFEFF${lines.join('\r\n')}`, 'utf8');
+      return { path, count: conclusions.length };
+    }
+    const lines = [`# 排查结论明细（${fromDate} ~ ${toDate}）`, ''];
+    for (const item of conclusions) {
+      lines.push(`## ${formatDay(new Date(item.concludedAt))} · ${item.todoTitle}`);
+      if (item.problem) lines.push(`- **问题定位**：${item.problem}`);
+      if (item.cause) lines.push(`- **原因**：${item.cause}`);
+      if (item.solution) lines.push(`- **解决方案**：${item.solution}`);
+      if (item.evidence.length) lines.push(`- **证据**：${item.evidence.join('；')}`);
+      lines.push(`- **来源**：${(item.conversationType === 3 ? '群组 · ' : '私聊 · ') + (item.conversationTitle || '')}（第 ${item.round} 轮，置信度 ${Math.round(item.confidence * 100)}%）`);
+      lines.push('');
+    }
+    const path = `${base}.md`;
+    writeFileSync(path, lines.join('\n'), 'utf8');
+    return { path, count: conclusions.length };
+  }
 }
 
 /** 只接受字符串 UID；可选 validSet 用来拒绝当天不存在的消息 ID。 */
@@ -460,32 +590,14 @@ function groupByDay(items) {
   return result;
 }
 
-/** 不足/超过目标条数时的合并与截断。 */
+/**
+ * 只做上限截断，不再凑数合并。
+ * 历史上「条数不足就拼成一条」会把几条无关事项的标题缝进同一段正文，
+ * 日报口径下这是最典型的脏数据；提示词已明确「材料少就少写」，这里保持原样。
+ */
 function mergeToRange(items, perDay) {
-  const max = perDay + 1;
-  const min = Math.max(1, perDay - 1);
-  if (items.length > max) {
-    const head = items.slice(0, max - 1);
-    const rest = items.slice(max - 1);
-    head.push({
-      title: items[0].title,
-      content: rest.map((item) => item.title).join('；').slice(0, 200)
-    });
-    return head;
-  }
-  if (items.length > min) return items;
-  if (items.length <= 1) return items;
-  // 条数不足：保留前 min-1 条，把剩下的合并进最后一条，避免总条数不增反降
-  const keepCount = Math.max(1, min - 1);
-  const keep = items.slice(0, keepCount);
-  const rest = items.slice(keepCount);
-  if (rest.length) {
-    keep.push({
-      title: rest[0].title,
-      content: rest.map((item) => item.content).join(' ').slice(0, 300)
-    });
-  }
-  return keep;
+  const max = Math.max(1, perDay + 1);
+  return items.length > max ? items.slice(0, max) : items;
 }
 
 function normalizeDate(value) {

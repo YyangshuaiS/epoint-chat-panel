@@ -179,6 +179,10 @@ export class TodoEngine {
       'SELECT title, conversation_type, target_id, notification_status FROM conversations WHERE id = ?',
       row.conversation_id
     );
+    const invest = this.store.get(
+      'SELECT invest_status, round FROM cases WHERE todo_id = ? ORDER BY created_at DESC LIMIT 1',
+      row.id
+    );
     const now = Date.now();
     // 只算真正与事项相关的消息；迁移来的旧卡把整段会话上下文都记成了 context
     const messageCount = Number(
@@ -203,6 +207,8 @@ export class TodoEngine {
       title: row.title,
       summary: row.summary,
       project: row.project_id || '',
+      projectSource: row.project_source || '',
+      projectMember: row.project_member || '',
       category: row.category,
       priority: row.priority,
       status: row.status,
@@ -225,6 +231,9 @@ export class TodoEngine {
       version: Number(row.version || 1),
       messageCount,
       hasUpdate: supplement > 0,
+      investStatus: invest ? String(invest.invest_status || 'idle') : 'idle',
+      investRound: invest ? Number(invest.round || 0) : 0,
+      suspectedResolvedAt: Number(row.suspected_resolved_at || 0),
       createdAt: row.created_at,
       updatedAt: row.updated_at
     };
@@ -276,7 +285,41 @@ export class TodoEngine {
       events,
       caseId: caseRow ? caseRow.id : '',
       draft,
+      investigation: this.investigationOf(todoId),
       keyMessages: pickKeyMessages(messages, 3)
+    };
+  }
+
+  /** 排查会话详情：状态机、轮次时间线、结论与追问发送方式（前端原位办理区数据源）。 */
+  investigationOf(todoId) {
+    const row = this.store.get(
+      `SELECT id, invest_status, round, conclusion_json, awaiting_since, last_reply_at
+       FROM cases WHERE todo_id = ? ORDER BY created_at DESC LIMIT 1`,
+      todoId
+    );
+    if (!row) return null;
+    const turns = this.store.all(
+      `SELECT round, verdict, followup_text, missing_json, evidence_json, error, created_at
+       FROM investigation_turns WHERE case_id = ? ORDER BY round ASC, created_at ASC LIMIT 30`,
+      row.id
+    ).map((entry) => ({
+      round: Number(entry.round || 0),
+      verdict: String(entry.verdict || ''),
+      followupText: String(entry.followup_text || ''),
+      missing: safeJson(entry.missing_json) || [],
+      evidenceCount: (safeJson(entry.evidence_json) || []).length,
+      error: String(entry.error || ''),
+      createdAt: Number(entry.created_at || 0)
+    }));
+    return {
+      caseId: row.id,
+      investStatus: String(row.invest_status || 'idle'),
+      round: Number(row.round || 0),
+      awaitingSince: Number(row.awaiting_since || 0),
+      lastReplyAt: Number(row.last_reply_at || 0),
+      conclusion: safeJson(row.conclusion_json) || null,
+      turns,
+      sendMode: String(this.config.investFollowupSendMode || 'auto')
     };
   }
 

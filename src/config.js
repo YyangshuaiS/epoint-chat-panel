@@ -17,6 +17,8 @@ export const DEFAULT_PROJECTS = [
     claudeMdPath: 'E:/workspace/huaianCS/CLAUDE.md',
     codegraphIndex: 'E:/workspace/huaianCS/.codegraph/codegraph.db',
     keywords: ['E3208000', 'HAYX', 'HAGQCG', 'HAJD'],
+    /** 该项目对应的人员：可填姓名、别名或 userId（私聊/所在群聊的问题默认归属此项目）。 */
+    members: [],
     owner: ''
   },
   {
@@ -29,6 +31,7 @@ export const DEFAULT_PROJECTS = [
     claudeMdPath: 'E:/workspace/linyi/dzjy-linyi-test/CLAUDE.md',
     codegraphIndex: 'E:/workspace/linyi/dzjy-linyi-test/.codegraph/codegraph.db',
     keywords: ['SDGP37', '26GCXM', '26GCJT'],
+    members: [],
     owner: ''
   },
   {
@@ -41,6 +44,7 @@ export const DEFAULT_PROJECTS = [
     claudeMdPath: 'E:/workspace/WXSL/CLAUDE.md',
     codegraphIndex: 'E:/workspace/WXSL/.codegraph/codegraph.db',
     keywords: ['WXYX', 'E3202000'],
+    members: [],
     owner: ''
   }
 ];
@@ -124,12 +128,30 @@ export const DEFAULT_CONFIG = {
   perDayTasks: 5,
   keepWeekend: false,
   projects: DEFAULT_PROJECTS,
+  /** 是否按「项目配置的人员」推断消息归属（默认开启）。 */
+  projectByMember: true,
   followupTemplates: FOLLOWUP_TEMPLATES,
   sensitiveWords: DEFAULT_SENSITIVE_WORDS,
   /** 办理工作台检索上限。 */
   codeSearchLimit: 80,
   /** LLM 精炼单批上限（批越大越容易被 max_tokens 截断）。 */
-  llmBatchSize: 8
+  llmBatchSize: 8,
+
+  // ---- 排查闭环（2026-12-03 设计文档第 3 节） ----
+  /** 排查追问发送方式：auto=信息不足自动发（仅私聊）；confirm=停在面板等人工确认。 */
+  investFollowupSendMode: 'auto',
+  /** 对方回复防抖：静默满该秒数才认为"说完了"，触发下一轮排查。 */
+  investReplyDebounceSec: 45,
+  /** 排查追问轮次上限：达到后停轮转人工。 */
+  investMaxRounds: 3,
+  /** 解决复核：根据后续聊天记录判断事项是否已被确认解决。 */
+  autoResolveEnabled: true,
+  /** 自动完成的置信度门槛（0–1 小数；群聊再高 0.1）。 */
+  autoResolveConfidence: 0.75,
+  /** 批量解决复核间隔（秒）：定时扫"有新消息的活跃事项"自动收尾。 */
+  resolveCheckIntervalSec: 1800,
+  /** 追问等待超时（小时）：超过后只加提醒事件，不关闭事项、不自动重发。 */
+  investAwaitTimeoutHours: 24
 };
 
 function isObject(value) {
@@ -223,6 +245,8 @@ export const CONFIG_FIELDS = [
   { key: 'privateUnreadDelayMin', group: 'item', label: '私聊未读静默（分钟）', type: 'number', min: 0, max: 240 },
   { key: 'privateReplyDelayMin', group: 'item', label: '私聊已读未回静默（分钟）', type: 'number', min: 0, max: 480 },
   { key: 'attentionDays', group: 'item', label: '关注摘要回看（天）', type: 'number', min: 1, max: 30 },
+  { key: 'projectByMember', group: 'item', label: '按人员归属项目', type: 'boolean',
+    help: '开启后：项目里配置的人员发起（或所在群聊里提出）的问题，默认归属该项目，办理时直接检索该项目代码' },
 
   { key: 'perDayTasks', group: 'report', label: '每天任务条数', type: 'number', min: 1, max: 20 },
   { key: 'keepWeekend', group: 'report', label: '任务清单包含周末', type: 'boolean' },
@@ -231,10 +255,26 @@ export const CONFIG_FIELDS = [
     help: '只对固定模板、非敏感词、未超频的同事会话生效' },
   { key: 'autoFollowupDailyLimit', group: 'auto', label: '单会话每日上限', type: 'number', min: 1, max: 50 },
   { key: 'autoFollowupCooldownMin', group: 'auto', label: '冷却（分钟）', type: 'number', min: 1, max: 1440 },
+  { key: 'investFollowupSendMode', group: 'auto', label: '排查追问发送方式', type: 'select',
+    options: ['auto', 'confirm'],
+    help: 'auto=排查中信息不足时自动把追问发给对方（仅私聊）；confirm=追问先停在面板，人工确认后发送。事项详情「开始排查」按钮旁有同款快捷开关' },
+  { key: 'investReplyDebounceSec', group: 'auto', label: '对方回复防抖（秒）', type: 'number', min: 15, max: 180,
+    help: '对方常连发多条（文字+截图），连续静默满该时长才认为"说完了"，触发下一轮排查' },
+  { key: 'investMaxRounds', group: 'auto', label: '排查追问轮次上限', type: 'number', min: 1, max: 6,
+    help: '达到上限后停止自动追问，面板提示人工介入' },
+  { key: 'autoResolveEnabled', group: 'auto', label: '自动判断事项已解决', type: 'boolean',
+    help: '根据后续聊天记录判断事项是否已被对方确认解决；达标自动完成并移出队列（可恢复），不达标标记"疑似已解决"待确认' },
+  { key: 'autoResolveConfidence', group: 'auto', label: '自动解决置信度门槛', type: 'text',
+    placeholder: '0.75',
+    help: '0–1 的小数；私聊达到该值自动完成，群聊需再高 0.1' },
+  { key: 'resolveCheckIntervalSec', group: 'auto', label: '批量解决复核间隔（秒）', type: 'number', min: 300, max: 86400,
+    help: '定时扫描"会话有新消息的活跃事项"判断是否已解决；无新消息的事项直接跳过，不重复消耗模型' },
+  { key: 'investAwaitTimeoutHours', group: 'auto', label: '追问等待超时（小时）', type: 'number', min: 1, max: 720,
+    help: '追问发出后对方超过该时长未回：只加提醒事件，不关闭事项、不自动重发' },
 
   { key: 'projects', group: 'data', label: '项目映射', type: 'json', maxItems: 30,
     normalizeItem: normalizeProject,
-    help: '数组；每项含 id/name/aliases/keywords 与代码仓库路径' },
+    help: '数组；每项含 id/name/aliases/keywords、代码仓库路径与 members（人员）。members 可填姓名、别名或 userId，该人员私聊或所在群聊的问题会默认归属此项目，并决定办理时的代码检索范围' },
   { key: 'followupTemplates', group: 'data', label: '固定追问模板', type: 'json', maxItems: 30,
     normalizeItem: normalizeTemplate,
     help: '数组；每项含 id/name/match/text，自动追问只能命中这些文案' }
@@ -250,6 +290,7 @@ function normalizeProject(item) {
     name: String(item.name || id).trim(),
     aliases: list(item.aliases),
     keywords: list(item.keywords),
+    members: normalizeMembers(item.members),
     repoProject: String(item.repoProject || '').trim(),
     repoProvince: item.repoProvince ? String(item.repoProvince) : null,
     repoProduct: item.repoProduct ? String(item.repoProduct) : null,
@@ -257,6 +298,36 @@ function normalizeProject(item) {
     codegraphIndex: String(item.codegraphIndex || '').trim(),
     owner: String(item.owner || '').trim()
   };
+}
+
+/**
+ * 归一化项目成员：字符串写成姓名/别名/userId，对象写成 { userId, name, aliases }。
+ * 保留两种形态原样存库，解释权在 src/engine/project-people.js。
+ */
+export function normalizeMembers(value) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new Error('members 必须是数组');
+  const out = [];
+  for (const entry of value) {
+    if (typeof entry === 'string') {
+      const text = entry.trim();
+      if (text) out.push(text);
+      continue;
+    }
+    if (entry && typeof entry === 'object') {
+      const userId = String(entry.userId ?? entry.user_id ?? '').trim();
+      const name = String(entry.name ?? entry.alias ?? '').trim();
+      const aliases = Array.isArray(entry.aliases)
+        ? entry.aliases.map((alias) => String(alias).trim()).filter(Boolean)
+        : [];
+      if (!userId && !name) continue;
+      out.push({ userId, name: name || userId, aliases });
+      continue;
+    }
+    throw new Error('members 的每一项必须是姓名或 { userId, name, aliases } 对象');
+  }
+  if (out.length > 500) throw new Error('members 最多 500 项');
+  return out;
 }
 
 function normalizeTemplate(item) {

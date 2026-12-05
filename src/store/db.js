@@ -180,6 +180,14 @@ const MIGRATIONS = [
   {
     version: 3,
     apply: migrateV3
+  },
+  {
+    version: 4,
+    apply: migrateV4
+  },
+  {
+    version: 5,
+    apply: migrateV5
   }
 ];
 
@@ -472,6 +480,59 @@ function migrateV3(store) {
       CREATE INDEX IF NOT EXISTS idx_todo_queue
       ON todos(status, responsibility, needs_action_since);
       CREATE INDEX IF NOT EXISTS idx_todo_activity ON todos(last_activity_at);
+    `);
+  });
+}
+
+/**
+ * v4 —— 项目归属来源。
+ *
+ * 项目可能是「按人员」判定的（配置了 members），也可能是文本关键词或模型给的。
+ * 记录来源才能在面板上说清楚"为什么是这个项目"，并在人员配置变化后允许纠正。
+ */
+function migrateV4(store) {
+  const columns = new Set(store.all('PRAGMA table_info(todos)').map((row) => String(row.name)));
+  if (!columns.has('project_source')) store.exec("ALTER TABLE todos ADD COLUMN project_source TEXT DEFAULT ''");
+  if (!columns.has('project_member')) store.exec("ALTER TABLE todos ADD COLUMN project_member TEXT DEFAULT ''");
+  store.exec("CREATE INDEX IF NOT EXISTS idx_todo_project ON todos(project_id, status);");
+}
+
+/**
+ * v5 —— 排查闭环与解决复核（2026-12-03 设计文档第 2 / 9 节）。
+ *
+ * - cases 升级为排查会话载体：invest_status 状态机、轮次、结论、等待时间；
+ * - investigation_turns：每轮排查的判定与追问记录，时间线可回溯；
+ * - todos 补解决复核字段：上次复核时间（幂等）与疑似已解决标记。
+ */
+function migrateV5(store) {
+  const columnsOf = (table) => new Set(store.all(`PRAGMA table_info(${table})`).map((row) => String(row.name)));
+  const addColumn = (table, name, ddl) => {
+    if (columnsOf(table).has(name)) return;
+    store.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  };
+  store.transaction(() => {
+    addColumn('cases', 'invest_status', "invest_status TEXT DEFAULT 'idle'");
+    addColumn('cases', 'round', 'round INTEGER DEFAULT 0');
+    addColumn('cases', 'conclusion_json', "conclusion_json TEXT DEFAULT ''");
+    addColumn('cases', 'awaiting_since', 'awaiting_since INTEGER DEFAULT 0');
+    addColumn('cases', 'last_reply_at', 'last_reply_at INTEGER DEFAULT 0');
+    addColumn('todos', 'last_resolved_check_at', 'last_resolved_check_at INTEGER DEFAULT 0');
+    addColumn('todos', 'suspected_resolved_at', 'suspected_resolved_at INTEGER DEFAULT 0');
+    store.exec(`
+      CREATE TABLE IF NOT EXISTS investigation_turns (
+        id TEXT PRIMARY KEY,
+        case_id TEXT NOT NULL,
+        round INTEGER NOT NULL,
+        verdict TEXT NOT NULL,
+        input_version INTEGER DEFAULT 0,
+        evidence_json TEXT DEFAULT '[]',
+        missing_json TEXT DEFAULT '[]',
+        followup_text TEXT DEFAULT '',
+        sent_uid TEXT DEFAULT '',
+        error TEXT DEFAULT '',
+        created_at INTEGER DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_it_case ON investigation_turns(case_id, round);
     `);
   });
 }

@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { readClaudeSections, searchCode } from './code-search.js';
 import { matchProject, writableModulesOf } from '../config.js';
+import { resolveProjectByPeople } from '../engine/project-people.js';
 
 const DRAFT_SYSTEM = `你是新点公共资源交易系统的开发助手，正在准备一条发给同事的即时通讯回复。
 你要同时产出两样东西：给对方看的短回复，和给我自己看的内部诊断。
@@ -41,6 +42,8 @@ export class CaseRunner {
     this.llm = llm;
     this.logger = logger;
     this.syncer = syncer;
+    /** 会话成员键缓存：办理时按人员定位项目，避免重复扫会话消息。 */
+    this.memberCache = new Map();
   }
 
   /** 由事项创建（或复用）Case，不改工作状态，只标分析状态。 */
@@ -53,7 +56,12 @@ export class CaseRunner {
     if (existing) {
       // 历史上下文可能由旧版本或后续补齐产生，复用 Case 时必须重新装配消息。
       const oldContext = safeJson(existing.context_json) || {};
-      const project = this.locateProject(`${todoRow.title} ${todoRow.summary} ${conversation ? conversation.title : ''}`);
+      const resolved = this.resolveProjectFor({
+        conversation,
+        text: `${todoRow.title} ${todoRow.summary} ${conversation ? conversation.title : ''}`,
+        todoRow
+      });
+      const project = resolved.project;
       const context = {
         ...oldContext,
         source: 'todo',
@@ -61,6 +69,8 @@ export class CaseRunner {
         conversationId: todoRow.conversation_id,
         conversationTitle: conversation ? conversation.title : '',
         projectId: project ? project.id : todoRow.project_id || oldContext.projectId || '',
+        projectSource: resolved.source || String(todoRow.project_source || ''),
+        projectMember: resolved.memberLabel || String(todoRow.project_member || ''),
         lastMessage: todoRow.summary || '',
         messages: this.todoMessages(todoId)
       };
@@ -75,7 +85,12 @@ export class CaseRunner {
       return this.get(existing.id);
     }
     const messages = this.todoMessages(todoId);
-    const project = this.locateProject(`${todoRow.title} ${todoRow.summary} ${conversation ? conversation.title : ''}`);
+    const resolved = this.resolveProjectFor({
+      conversation,
+      text: `${todoRow.title} ${todoRow.summary} ${conversation ? conversation.title : ''}`,
+      todoRow
+    });
+    const project = resolved.project;
     const id = randomUUID();
     const context = {
       source: 'todo',
@@ -83,6 +98,8 @@ export class CaseRunner {
       conversationId: todoRow.conversation_id,
       conversationTitle: conversation ? conversation.title : '',
       projectId: project ? project.id : todoRow.project_id || '',
+      projectSource: resolved.source || String(todoRow.project_source || ''),
+      projectMember: resolved.memberLabel || String(todoRow.project_member || ''),
       lastMessage: todoRow.summary || '',
       messages
     };
@@ -107,7 +124,8 @@ export class CaseRunner {
     const messages = this.recentMessages(conversationId, 20, messageUid);
     const last = messages.length ? messages[messages.length - 1] : null;
     const title = String((last && last.text) || conversation.title || '办理').slice(0, 40);
-    const project = this.locateProject(`${title} ${conversation.title}`);
+    const resolved = this.resolveProjectFor({ conversation, text: `${title} ${conversation.title}` });
+    const project = resolved.project;
     const id = randomUUID();
     this.store.run(
       'INSERT INTO cases (id, todo_id, title, project_id, status, context_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -121,6 +139,8 @@ export class CaseRunner {
         conversationId,
         conversationTitle: conversation.title,
         projectId: project ? project.id : '',
+        projectSource: resolved.source || '',
+        projectMember: resolved.memberLabel || '',
         messages
       }),
       Date.now()
@@ -186,7 +206,7 @@ export class CaseRunner {
     const claudeSections = project && project.claudeMdPath ? readClaudeSections(project.claudeMdPath) : { exists: false, sections: [] };
     const { evidence, missing } = this.collectEvidence(item, project, facts);
 
-    const card = buildSessionCard({ item, project, facts, claudeSections });
+    const card = buildSessionCard({ item, project, facts, claudeSections, projectBasis: projectBasisText(item.context) });
     let structured = null;
     let degraded = false;
     let error = '';
@@ -299,7 +319,9 @@ export class CaseRunner {
       if (mentionsError && !hasError) needs.push('完整报错原文');
       if (needs.length) missing.push('代码检索没有命中，需要补充' + needs.join('和'));
     }
-    if (!project) missing.push('未能判断所属项目，请确认是淮安、临沂还是无锡');
+    if (!project) {
+      missing.push('未识别所属项目：可到设置里给项目配置 members（人员），或在项目映射里补充关键词；也可以确认是淮安、临沂还是无锡');
+    }
     return { evidence, missing };
   }
 
@@ -366,30 +388,58 @@ export class CaseRunner {
     return this.getDraft(draftId);
   }
 
-  /** 发送成功后：草稿置为已发送，事项进入等待。 */
+  /**
+   * 发送成功后：草稿置为已发送。
+   *
+   * 排查会话中（investigating / pending_send / awaiting_reply）的事项保持"待处理"可见，
+   * 由排查状态机接管，不再切 replied/waiting——否则用户会看到"发送后事项消失"。
+   * 人工发出 pending_send 的追问时，排查状态推进到"等待回复"。
+   */
   markDraftSent(draftId, messageUid) {
     this.store.run("UPDATE drafts SET status = 'sent', sent_uid = ? WHERE id = ?", messageUid, draftId);
     const row = this.store.get('SELECT * FROM drafts WHERE id = ?', draftId);
     if (!row) return null;
     const caseRow = this.store.get('SELECT * FROM cases WHERE id = ?', row.case_id);
-    this.store.run("UPDATE cases SET status = 'replied' WHERE id = ?", row.case_id);
+    const investStatus = String((caseRow && caseRow.invest_status) || 'idle');
+    const investActive = ['investigating', 'pending_send', 'awaiting_reply'].includes(investStatus);
+    if (!investActive) {
+      this.store.run("UPDATE cases SET status = 'replied' WHERE id = ?", row.case_id);
+    } else if (investStatus === 'pending_send' && row.kind === 'followup') {
+      this.store.run(
+        "UPDATE cases SET invest_status = 'awaiting_reply', awaiting_since = ? WHERE id = ?",
+        Date.now(),
+        row.case_id
+      );
+    }
     if (caseRow && caseRow.todo_id) {
       const todo = this.store.get('SELECT * FROM todos WHERE id = ?', caseRow.todo_id);
       if (todo && todo.status !== 'done') {
-        this.store.run(
-          `UPDATE todos SET status = 'waiting', needs_action_since = 0, analysis_status = 'ready',
-             last_activity_at = ?, version = ?, updated_at = ? WHERE id = ?`,
-          Date.now(),
-          Number(todo.version || 1) + 1,
-          Date.now(),
-          todo.id
-        );
+        if (investActive) {
+          // 排查中的事项留在主队列，只推进活动时间，不进"等待"页签
+          this.store.run(
+            `UPDATE todos SET needs_action_since = 0, analysis_status = 'ready',
+               last_activity_at = ?, version = ?, updated_at = ? WHERE id = ?`,
+            Date.now(),
+            Number(todo.version || 1) + 1,
+            Date.now(),
+            todo.id
+          );
+        } else {
+          this.store.run(
+            `UPDATE todos SET status = 'waiting', needs_action_since = 0, analysis_status = 'ready',
+               last_activity_at = ?, version = ?, updated_at = ? WHERE id = ?`,
+            Date.now(),
+            Number(todo.version || 1) + 1,
+            Date.now(),
+            todo.id
+          );
+        }
         this.store.run(
           'INSERT INTO todo_events (id, todo_id, type, payload, created_at) VALUES (?, ?, ?, ?, ?)',
           randomUUID(),
           todo.id,
           'replied',
-          JSON.stringify({ draftId, messageUid, source: 'panel' }),
+          JSON.stringify({ draftId, messageUid, source: 'panel', investStatus }),
           Date.now()
         );
       }
@@ -447,8 +497,35 @@ export class CaseRunner {
     };
   }
 
-  locateProject(text) {
-    return matchProject(this.config.projects, text);
+  /**
+   * 事项/会话的项目归属，返回 { project, source, memberLabel }。
+   *
+   * 优先级：项目配置的人员（会话里出现的人）> 事项已记录的按人员归属 > 会话标题与消息文本关键词。
+   * 办理时用这里的结论决定三层代码检索范围，因此"人员配置即事实"。
+   */
+  resolveProjectFor({ conversation, text, todoRow } = {}) {
+    const projects = this.config.projects || [];
+    if (conversation) {
+      const people = resolveProjectByPeople({
+        projects,
+        conversation,
+        message: null,
+        store: this.store,
+        cache: this.memberCache
+      });
+      if (people) {
+        return { project: people.project, source: 'member', memberLabel: people.memberLabel || '', detail: people.detail || '' };
+      }
+    }
+    if (todoRow && String(todoRow.project_source || '') === 'member' && todoRow.project_id) {
+      const kept = projects.find((entry) => entry.id === todoRow.project_id);
+      if (kept) {
+        return { project: kept, source: 'member', memberLabel: String(todoRow.project_member || ''), detail: '沿用事项归属' };
+      }
+    }
+    const matched = matchProject(projects, text || '');
+    if (matched) return { project: matched, source: 'text', memberLabel: '', detail: '文本匹配' };
+    return { project: null, source: '', memberLabel: '', detail: '' };
   }
 
   /** 事项的来源消息（按时间升序），没有关系记录时回退到会话最近消息。 */
@@ -493,7 +570,7 @@ export class CaseRunner {
 }
 
 /** L2 会话卡片：身份 + 项目卡片 + 硬规则 + 任务事实（≤400 字）。 */
-export function buildSessionCard({ item, project, facts, claudeSections }) {
+export function buildSessionCard({ item, project, facts, claudeSections, projectBasis }) {
   const writable = project ? writableModulesOf(project) : [];
   const lines = [
     `你正在处理一条来自即时通讯的问题事项：${item.title}`,
@@ -501,6 +578,7 @@ export function buildSessionCard({ item, project, facts, claudeSections }) {
     project
       ? `项目：${project.name}（产品版本 ${versionOf(project)}）`
       : '项目：未识别（请根据消息内容判断，或询问对方）',
+    project && projectBasis ? `归属依据：${projectBasis}` : '',
     project ? `代码层：项目层 ${project.repoProject}${writable.length ? `（仅可改 ${writable.join('、')}）` : ''}` : '',
     project && project.repoProvince ? `省版层 ${project.repoProvince}（只读）` : '',
     project && project.repoProduct ? `产品层 ${project.repoProduct}（只读）` : '',
@@ -515,6 +593,16 @@ export function buildSessionCard({ item, project, facts, claudeSections }) {
     `本次事实：${facts.rawText.replace(/\s+/g, ' ').slice(0, 300)}`
   ].filter(Boolean);
   return lines.join('\n').slice(0, 1600);
+}
+
+/** 项目归属依据的人话说明：让模型知道项目是配置事实而不是猜的。 */
+export function projectBasisText(context) {
+  const source = String((context && context.projectSource) || '');
+  const member = String((context && context.projectMember) || '').trim();
+  if (source === 'member') return member ? `按人员 ${member} 归属（配置事实，不要改判）` : '按人员归属（配置事实，不要改判）';
+  if (source === 'text') return '按会话标题或消息关键词匹配，可能不准确';
+  if (source === 'model') return '由模型根据消息内容判断';
+  return '';
 }
 
 function versionOf(project) {
